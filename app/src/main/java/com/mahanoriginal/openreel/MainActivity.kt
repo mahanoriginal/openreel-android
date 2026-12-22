@@ -284,7 +284,7 @@ class MainActivity : Activity() {
                 }
                 AlertDialog.Builder(this@MainActivity)
                     .setTitle("Download File")
-                    .setMessage("Download "$filename" from $host?")
+                    .setMessage("Download \"$filename\" from $host?")
                     .setNegativeButton("Cancel", null)
                     .setPositiveButton("Download") { _, _ ->
                         startSafeDownload(url, userAgent, contentDisposition, mimeType, filename)
@@ -686,8 +686,8 @@ class MainActivity : Activity() {
         ) { raw ->
             val elements = mutableListOf<String>()
             try {
-                val unquoted = if (raw != null && raw.startsWith(""") && raw.endsWith(""")) {
-                    JSONObject("{"v":$raw}").optString("v", "[]")
+                val unquoted = if (raw != null && raw.startsWith("\"") && raw.endsWith("\"")) {
+                    JSONObject("{\"v\":$raw}").optString("v", "[]")
                 } else {
                     raw ?: "[]"
                 }

@@ -11,7 +11,8 @@ var LS_KEYS = {
   sites: "openreel.sites.v1",
   bookmarks: "openreel.siteBookmarks.v1",
   history: "openreel.history.v1",
-  categories: "openreel.categories.v1"
+  categories: "openreel.categories.v1",
+  adBlock: "openreel.adBlock.v1"
 };
 var HISTORY_CAP = 200;
 
@@ -20,6 +21,12 @@ function lsGet(key, fallback) {
     var raw = localStorage.getItem(key);
     var value = raw ? JSON.parse(raw) : fallback;
     return Array.isArray(value) ? value : fallback;
+  } catch (e) { return fallback; }
+}
+function lsGetBool(key, fallback) {
+  try {
+    var raw = localStorage.getItem(key);
+    return raw == null ? fallback : JSON.parse(raw) === true;
   } catch (e) { return fallback; }
 }
 function lsSet(key, value) {
@@ -35,6 +42,7 @@ var state = {
   bookmarks: lsGet(LS_KEYS.bookmarks, []),
   history: lsGet(LS_KEYS.history, []),
   categories: lsGet(LS_KEYS.categories, []),
+  adBlock: lsGetBool(LS_KEYS.adBlock, true),
   libraryFilter: "all" // "all" | "none" | category id
 };
 
@@ -50,6 +58,19 @@ function categoryName(id) {
   return category ? category.name : "";
 }
 function saveHistory() { lsSet(LS_KEYS.history, state.history); }
+function syncAdBlockToNative() {
+  try {
+    if (window.AndroidBridge && window.AndroidBridge.setAdBlockEnabled) {
+      window.AndroidBridge.setAdBlockEnabled(state.adBlock);
+    }
+  } catch (e) {}
+}
+function setAdBlockEnabled(enabled) {
+  state.adBlock = enabled === true;
+  lsSet(LS_KEYS.adBlock, state.adBlock);
+  syncAdBlockToNative();
+  toast(state.adBlock ? "Ad blocker on" : "Ad blocker off");
+}
 
 function esc(value) {
   return String(value == null ? "" : value)
@@ -204,6 +225,7 @@ function openInBrowser(url, siteId, siteName, bookmarkId) {
   if (!isRecordableUrl(url)) { toast("That page cannot be opened"); return; }
   vibrate(15);
   var context = siteContextFor(url, siteId, siteName);
+  syncAdBlockToNative();
   if (window.AndroidBridge && window.AndroidBridge.openSite) {
     window.AndroidBridge.openSite(
       url, context.siteId, context.siteName, bookmarkId || ""
@@ -531,6 +553,14 @@ function renderSites() {
     '<div class="page-head"><div class="page-title">My Sites</div>' +
     '<p class="page-sub">Your personal sources. Each site loads normally ' +
     "inside OpenReel, through all its pages and layers.</p></div>" +
+    '<div class="adblock-card">' +
+    '<label class="switch-row adblock-row"><span class="switch-text">' +
+    "<b>Ad blocker</b><span>Blocks ad networks, popunders, redirect " +
+    "hops and fake dialogs while you browse. The browser toolbar " +
+    "shows how many were blocked.</span></span>" +
+    '<span class="switch"><input type="checkbox" id="adblock-toggle"' +
+    (state.adBlock ? " checked" : "") +
+    '><span class="track"></span></span></label></div>' +
     '<div class="hint-card">' + ICONS.shield +
     "<span>Popups and external-app redirects are blocked while you " +
     "browse. Tap <b>Bookmark</b> in the browser toolbar to save the " +
@@ -553,6 +583,9 @@ function renderSites() {
     toast("Site added");
     renderSites();
   }
+  document.getElementById("adblock-toggle").addEventListener("change", function (e) {
+    setAdBlockEnabled(e.target.checked);
+  });
   document.getElementById("site-add").addEventListener("click", addSite);
   document.getElementById("site-url").addEventListener("keydown", function (e) {
     if (e.key === "Enter") addSite();
@@ -1154,4 +1187,5 @@ function showRenameModal(heading, current, onSave) {
 /* Boot                                                                */
 /* ------------------------------------------------------------------ */
 
+syncAdBlockToNative();
 render();

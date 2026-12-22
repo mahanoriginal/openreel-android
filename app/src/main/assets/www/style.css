@@ -516,3 +516,14 @@ input:focus, select:focus { border-color: var(--accent); background: var(--surfa
     transition-duration: .01ms !important;
   }
 }
+
+/* ---------- Ad blocker setting ---------- */
+.adblock-card {
+  background: linear-gradient(160deg, var(--surface-2), var(--surface));
+  border: 1px solid rgba(255, 150, 58, .28);
+  border-radius: var(--radius);
+  padding: 4px 16px 14px;
+  margin-bottom: 14px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, .3);
+}
+.adblock-card .adblock-row { border-top: none; margin-top: 10px; padding-top: 6px; }

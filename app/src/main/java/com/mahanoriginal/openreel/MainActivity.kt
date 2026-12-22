@@ -17,6 +17,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.JavascriptInterface
+import android.webkit.JsPromptResult
+import android.webkit.JsResult
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -32,6 +34,8 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * OpenReel shell.
@@ -51,6 +55,12 @@ import org.json.JSONObject
  *  - intent://, market://, tel:, mailto: and every other scheme is blocked.
  *  - window.open popups are refused (no multiple windows, onCreateWindow
  *    returns false), so ad scripts cannot spawn new windows.
+ *
+ * On top of that, a layered ad blocker (see AdBlocker.kt) runs in the
+ * browser view: network-level domain/path interception, main-frame
+ * redirect/popunder defense, JS-dialog auto-dismissal, and injected
+ * cosmetic filtering. It can be turned off in My Sites; the choice is
+ * persisted natively and mirrored in the UI's localStorage.
  */
 class MainActivity : Activity() {
 
@@ -59,7 +69,23 @@ class MainActivity : Activity() {
     private lateinit var browserContainer: LinearLayout
     private lateinit var browserWebView: WebView
     private lateinit var browserTitle: TextView
+    private lateinit var blockedCounter: TextView
     private lateinit var updateButton: Button
+
+    private lateinit var adBlocker: AdBlocker
+    @Volatile
+    private var adBlockEnabled: Boolean = true
+    private val blockedCount = AtomicInteger(0)
+    private val cosmeticBlockedCount = AtomicInteger(0)
+    // Last cumulative cosmetic count reported by the current page, so
+    // repeated reports of the same page do not double-count.
+    private var lastCosmeticPageCount: Int = 0
+    // Host of the page the user opened / is currently on. Its
+    // first-party resources are never ad-blocked.
+    @Volatile
+    private var currentFirstPartyHost: String = ""
+    // Recent cross-site main-frame hops, for rapid redirect-chain defense.
+    private val recentHops = ArrayDeque<Pair<Long, String>>()
 
     private var customView: View? = null
     private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
@@ -90,6 +116,10 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+
+        adBlocker = AdBlocker(this)
+        adBlockEnabled = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getBoolean(PREF_AD_BLOCK, true)
 
         rootLayout = FrameLayout(this)
 
@@ -135,25 +165,79 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             allowUniversalAccessFromFileURLs = false
             cacheMode = WebSettings.LOAD_DEFAULT
-            userAgentString = userAgentString + " OpenReel/1.0"
+            userAgentString = userAgentString + " OpenReel/1.0.1"
         }
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean {
-                val url = request?.url?.toString() ?: return true
-                return !isAllowedUrl(url)
+                val uri = request?.url ?: return true
+                val url = uri.toString()
+                if (!isAllowedUrl(url)) return true
+                if (!isUi && request.isForMainFrame) {
+                    return shouldBlockMainFrameNavigation(uri, request.hasGesture())
+                }
+                return false
             }
 
             @Deprecated("Deprecated in Java")
             override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean {
                 if (url == null) return true
-                return !isAllowedUrl(url)
+                if (!isAllowedUrl(url)) return true
+                if (!isUi) {
+                    return shouldBlockMainFrameNavigation(Uri.parse(url), hasGesture = false)
+                }
+                return false
+            }
+
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                if (!adBlockEnabled) return null
+                val uri = request?.url ?: return null
+                val scheme = uri.scheme?.lowercase()
+                if (scheme != "http" && scheme != "https") return null
+                // Main-frame documents are handled by navigation rules;
+                // interception is for subresources (scripts, iframes,
+                // images, XHR) that carry the ads.
+                if (request.isForMainFrame) return null
+                val firstParty = if (isUi) null else currentFirstPartyHost
+                return if (adBlocker.shouldBlock(uri, firstParty)) {
+                    noteBlocked()
+                    emptyBlockedResponse()
+                } else {
+                    null
+                }
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                url: String?
+            ): WebResourceResponse? {
+                if (!adBlockEnabled || url == null) return null
+                val uri = Uri.parse(url)
+                val scheme = uri.scheme?.lowercase()
+                if (scheme != "http" && scheme != "https") return null
+                val firstParty = if (isUi) null else currentFirstPartyHost
+                return if (adBlocker.shouldBlock(uri, firstParty)) {
+                    noteBlocked()
+                    emptyBlockedResponse()
+                } else {
+                    null
+                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 if (!isUi) {
+                    // The page the user landed on becomes the exempt
+                    // first party for everything it loads.
+                    Uri.parse(url ?: "").host?.let { host ->
+                        if (host.isNotBlank()) currentFirstPartyHost = host
+                    }
+                    injectCosmeticFilter()
                     browserTitle.text = view?.title?.takeIf { it.isNotBlank() }
                         ?: currentSiteName
                     if (url != null && url != lastErrorUrl) {
@@ -194,6 +278,39 @@ class MainActivity : Activity() {
             }
         }
         webView.webChromeClient = object : WebChromeClient() {
+            // Fake system dialogs are an ad staple: never let a page
+            // trap the user in alert/confirm/prompt loops.
+            override fun onJsAlert(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                result: JsResult?
+            ): Boolean {
+                result?.confirm()
+                return true
+            }
+
+            override fun onJsConfirm(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                result: JsResult?
+            ): Boolean {
+                result?.cancel()
+                return true
+            }
+
+            override fun onJsPrompt(
+                view: WebView?,
+                url: String?,
+                message: String?,
+                defaultValue: String?,
+                result: JsPromptResult?
+            ): Boolean {
+                result?.cancel()
+                return true
+            }
+
             // Refuse every popup / new-window request.
             override fun onCreateWindow(
                 view: WebView?,
@@ -295,6 +412,17 @@ class MainActivity : Activity() {
             ).apply { setMargins(12, 0, 12, 0) }
         }
         toolbar.addView(browserTitle)
+        blockedCounter = TextView(this).apply {
+            setTextColor(0xFFFFB03A.toInt())
+            textSize = 11f
+            maxLines = 1
+            text = blockedCounterText()
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { setMargins(6, 0, 6, 0) }
+        }
+        toolbar.addView(blockedCounter)
         toolbar.addView(toolbarButton("Bookmark") { captureBookmark("add") })
         updateButton = toolbarButton("Update") { captureBookmark("update") }
         updateButton.visibility = View.GONE
@@ -326,6 +454,12 @@ class MainActivity : Activity() {
         currentSiteName = siteName
         currentBookmarkId = bookmarkId
         browserTitle.text = siteName
+        blockedCount.set(0)
+        cosmeticBlockedCount.set(0)
+        lastCosmeticPageCount = 0
+        updateBlockedCounter()
+        recentHops.clear()
+        currentFirstPartyHost = Uri.parse(url).host ?: ""
         updateButton.visibility = if (bookmarkId.isNotEmpty()) View.VISIBLE else View.GONE
         browserContainer.visibility = View.VISIBLE
         uiWebView.visibility = View.GONE
@@ -368,7 +502,8 @@ class MainActivity : Activity() {
               return JSON.stringify({
                 url: location.href,
                 title: document.title || location.href,
-                cover: cover || ''
+                cover: cover || '',
+                adBlocked: window.__openReelBlockedCount || 0
               });
             })()
         """.trimIndent()
@@ -395,7 +530,11 @@ class MainActivity : Activity() {
      */
     private fun reportCurrentPage() {
         if (browserContainer.visibility != View.VISIBLE) return
+        // Re-run cosmetic cleanup for single-page sites that swapped
+        // content without a reload; the script is idempotent.
+        injectCosmeticFilter()
         extractPageMetadata { payload ->
+            noteCosmeticBlocked(payload.optInt("adBlocked", 0))
             val url = payload.optString("url")
             if (!isAllowedUrl(url) || url.startsWith("about:") ||
                 url.startsWith("data:") || url.startsWith("blob:") ||
@@ -438,6 +577,113 @@ class MainActivity : Activity() {
                     .show()
             }
         }
+    }
+
+
+    // ------------------------------------------------------------------
+    // Ad blocker helpers
+    // ------------------------------------------------------------------
+
+    private fun emptyBlockedResponse(): WebResourceResponse {
+        return WebResourceResponse(
+            "text/plain",
+            "UTF-8",
+            204,
+            "No Content",
+            mapOf("Cache-Control" to "no-store"),
+            ByteArrayInputStream(ByteArray(0))
+        )
+    }
+
+    private fun blockedCounterText(): String {
+        if (!adBlockEnabled) return "Ads: off"
+        val total = blockedCount.get() + cosmeticBlockedCount.get()
+        return "Ads blocked: $total"
+    }
+
+    private fun updateBlockedCounter() {
+        if (!::blockedCounter.isInitialized) return
+        val text = blockedCounterText()
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            blockedCounter.text = text
+        } else {
+            pageHandler.post { blockedCounter.text = text }
+        }
+    }
+
+    private fun noteBlocked() {
+        blockedCount.incrementAndGet()
+        updateBlockedCounter()
+    }
+
+    /**
+     * Fold a page's cumulative cosmetic-removal count into the session
+     * total. Same page reporting again adds only the delta; a new page
+     * (count restarted lower) adds its full count.
+     */
+    private fun noteCosmeticBlocked(pageCount: Int) {
+        if (pageCount <= 0) return
+        val delta = if (pageCount >= lastCosmeticPageCount) {
+            pageCount - lastCosmeticPageCount
+        } else {
+            pageCount
+        }
+        lastCosmeticPageCount = pageCount
+        if (delta > 0) {
+            cosmeticBlockedCount.addAndGet(delta)
+            updateBlockedCounter()
+        }
+    }
+
+    private fun injectCosmeticFilter() {
+        if (!adBlockEnabled) return
+        if (browserContainer.visibility != View.VISIBLE) return
+        browserWebView.evaluateJavascript(adBlocker.cosmeticScript()) { result ->
+            noteCosmeticBlocked(result?.trim()?.toIntOrNull() ?: 0)
+        }
+    }
+
+    /**
+     * Main-frame redirect/popunder defense. Returns true to block.
+     * Conservative by design:
+     *  - Blocked hosts and known redirector endpoints are blocked when
+     *    they are not the current site's first party.
+     *  - A rapid chain of script-initiated hops across different sites
+     *    (no user gesture) is blocked after a few hops; normal tapped
+     *    links and same-site navigation are never touched.
+     *  - Allowed cross-site navigations become the new first party.
+     */
+    private fun shouldBlockMainFrameNavigation(uri: Uri, hasGesture: Boolean): Boolean {
+        if (!adBlockEnabled) {
+            uri.host?.let { if (it.isNotBlank()) currentFirstPartyHost = it }
+            return false
+        }
+        val host = uri.host ?: return false
+        if (adBlocker.isFirstParty(host, currentFirstPartyHost)) {
+            currentFirstPartyHost = host
+            return false
+        }
+        if (adBlocker.isRedirector(uri, currentFirstPartyHost)) {
+            noteBlocked()
+            return true
+        }
+        if (!hasGesture) {
+            val now = System.currentTimeMillis()
+            val registrable = AdBlocker.registrableDomain(host)
+            recentHops.addLast(now to registrable)
+            while (recentHops.isNotEmpty() && now - recentHops.first().first > 5000) {
+                recentHops.removeFirst()
+            }
+            val distinctSites = recentHops.map { it.second }.toSet()
+            if (recentHops.size >= 4 && distinctSites.size >= 4) {
+                noteBlocked()
+                return true
+            }
+        } else {
+            recentHops.clear()
+        }
+        currentFirstPartyHost = host
+        return false
     }
 
     private fun isAllowedUrl(url: String): Boolean {
@@ -496,6 +742,8 @@ class MainActivity : Activity() {
 
     companion object {
         private const val FILE_CHOOSER_REQUEST = 4711
+        private const val PREFS_NAME = "openreel"
+        private const val PREF_AD_BLOCK = "adBlockEnabled"
     }
 
     inner class AndroidBridge {
@@ -521,6 +769,18 @@ class MainActivity : Activity() {
         fun openSite(url: String, siteId: String, siteName: String, bookmarkId: String) {
             runOnUiThread { openBrowser(url, siteId, siteName, bookmarkId) }
         }
+
+        /** Ad-blocker toggle from My Sites; persisted natively. */
+        @JavascriptInterface
+        fun setAdBlockEnabled(enabled: Boolean) {
+            adBlockEnabled = enabled
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit().putBoolean(PREF_AD_BLOCK, enabled).apply()
+            runOnUiThread { updateBlockedCounter() }
+        }
+
+        @JavascriptInterface
+        fun isAdBlockEnabled(): Boolean = adBlockEnabled
 
         /** After a mid-session bookmark, auto-track that bookmark. */
         @JavascriptInterface

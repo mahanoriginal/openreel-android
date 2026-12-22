@@ -15,6 +15,17 @@ everything in the app is added by you and stored only on your device.
   Popups, `window.open`, downloads and external-app intents
   (`intent://`, `market://`, `tel:`…) are blocked, so a page can never
   throw you into Chrome or another app.
+- **Ad blocker (on by default)** — layered defense inside the
+  browser view: a bundled blocklist of ad/popunder/push/adult-ad
+  networks and crypto miners blocked at network level, main-frame
+  redirect/popunder hop defense, fake JS dialogs auto-dismissed,
+  `window.open` neutralized, and cosmetic filtering that hides ad
+  containers and removes transparent full-screen click-catcher
+  overlays. The browser toolbar shows **Ads blocked: N** for the
+  session. Turn it off (or back on) with the **Ad blocker** switch
+  in My Sites; the choice is remembered. The current site's own
+  first-party resources and video files are never blocked, so sites
+  keep loading as themselves.
 - **Library bookmarks with covers** — the **Bookmark** button in the
   browser toolbar saves the exact page you are on: URL, title, cover
   image (`og:image`, else Twitter image, else favicon, else a
@@ -56,6 +67,37 @@ onboarding hero. Inline SVG icons throughout (no emoji), system
 fonts, no external assets, safe-area aware, 44px+ touch targets,
 `prefers-reduced-motion` respected, transform/opacity animation only.
 
+## Ad blocker details
+
+Four layers, all inside the My Sites browser view (the toggle is in
+My Sites, default on):
+
+1. **Network blocking** — subresource requests (scripts, iframes,
+   images, XHR) to listed ad domains or strong ad URL patterns are
+   answered with an empty `204` before they load. The list is
+   `app/src/main/assets/adblock-domains.txt`: one registrable domain
+   per line, host-suffix matching (`doubleclick.net` also blocks
+   `ads.doubleclick.net`, never `notdoubleclick.example.com`). To
+   extend it, add a lowercase domain per line — no scheme, no path.
+   Do not add video CDNs or a site's own domain.
+2. **Redirect/popunder defense** — main-frame navigations to blocked
+   hosts or known redirector endpoints are refused, as are rapid
+   chains of script-initiated hops across different sites. Tapped
+   links and same-site navigation are not touched.
+3. **Dialog/popup defense** — `window.open` is refused natively and
+   neutralized in-page; `alert` is auto-dismissed and
+   `confirm`/`prompt` auto-cancelled so pages cannot trap you.
+4. **Cosmetic filtering** — an injected script hides ad containers,
+   removes iframes/links to blocked hosts, and removes transparent
+   fixed full-screen click-catcher overlays sitting above the page
+   or video. It re-runs on DOM changes, so single-page sites are
+   covered too.
+
+Safety: the site you opened (its registrable domain) and video-file
+URLs (`.mp4`, `.m3u8`, `.ts`, `.webm`, `.mpd`, …) are always exempt.
+If a site breaks with the blocker on, flip the My Sites switch off
+for that session and report the site so the list/rules can be tuned.
+
 ## How it works
 
 Two WebViews: the bundled UI (Home / Library / My Sites / History,
@@ -87,9 +129,16 @@ an older build, uninstall first.)
 ## Project layout
 
 - `app/src/main/java/com/mahanoriginal/openreel/MainActivity.kt` —
-  shell: UI WebView + My Sites browser WebView with toolbar, strict
-  navigation rules, fullscreen video, page metadata extraction,
-  history/auto-track reporting, gallery image picker for covers.
+  shell: UI WebView + My Sites browser WebView with toolbar (incl.
+  the Ads blocked counter), strict navigation rules, ad-blocker
+  interception/redirect/dialog defense, fullscreen video, page
+  metadata extraction, history/auto-track reporting, gallery image
+  picker for covers.
+- `app/src/main/java/com/mahanoriginal/openreel/AdBlocker.kt` —
+  blocklist loading, host-suffix/path/redirector matching,
+  first-party and video exemptions, cosmetic injection script.
+- `app/src/main/assets/adblock-domains.txt` — bundled ad domain
+  list (see "Ad blocker details" for how to extend it).
 - `app/src/main/assets/www/` — app UI (`index.html`, `style.css`,
   `app.js`: home/continue, library with categories and manual
   covers, my sites, history).
@@ -101,4 +150,4 @@ an older build, uninstall first.)
 
 Kotlin, single Activity, no third-party Android dependencies beyond
 AndroidX Core. AGP 8.5.2, Kotlin 1.9.24, Gradle 8.9, compileSdk 34,
-minSdk 24, version 1.0.0.
+minSdk 24, version 1.0.1.

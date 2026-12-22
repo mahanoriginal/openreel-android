@@ -2,50 +2,106 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#0d0a12" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no" />
   <title>OpenReel</title>
-  <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
-  <header id="topbar">
-    <div id="brand">
-      <span class="brand-mark" aria-hidden="true">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
-          <circle cx="12" cy="12" r="8.6"/>
-          <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none"/>
-          <circle cx="12" cy="6.6" r="1.7"/>
-          <circle cx="16.7" cy="14.7" r="1.7"/>
-          <circle cx="7.3" cy="14.7" r="1.7"/>
-        </svg>
-      </span>
-      OPEN<em>REEL</em>
+  <div id="app" class="app-shell">
+    <!-- Blurred Sticky Top Header -->
+    <header class="top-header">
+      <div class="brand-row">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 28 28" width="26" height="26" fill="none">
+            <circle cx="14" cy="14" r="11.5" stroke="#F5A623" stroke-width="2.2"/>
+            <polygon points="11.2,9.2 19.6,14 11.2,18.8" fill="#F5A623"/>
+            <circle cx="14" cy="5.5" r="1.4" fill="#2DD4BF"/>
+            <circle cx="14" cy="22.5" r="1.4" fill="#2DD4BF"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-name">OpenReel</span>
+          <span id="headerSubtitle" class="brand-sub">Personal Cinema Library</span>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="btnHeaderShield" class="shield-pill" type="button" aria-label="Ad Shield Status">
+          <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor">
+            <path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1 13.5l-3.2-3.2 1.4-1.4 1.8 1.8 4.2-4.2 1.4 1.4-5.6 5.6z"/>
+          </svg>
+          <span id="headerShieldText">Shield</span>
+        </button>
+        <button id="btnHeaderAddSite" class="icon-btn primary-glow" type="button" aria-label="Add website">
+          <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19"/>
+            <line x1="5" y1="12" x2="19" y2="12"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Screen Viewport -->
+    <main id="screenHost" class="screen-host"></main>
+
+    <!-- Bottom Navigation -->
+    <nav class="bottom-nav" aria-label="Primary Navigation">
+      <button class="nav-item active" data-tab="home" type="button">
+        <span class="nav-icon">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6.5h-5V21H4a1 1 0 0 1-1-1v-9.5z"/>
+          </svg>
+        </span>
+        <span class="nav-label">Home</span>
+      </button>
+      <button class="nav-item" data-tab="library" type="button">
+        <span class="nav-icon">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/>
+          </svg>
+        </span>
+        <span class="nav-label">Library</span>
+      </button>
+      <button class="nav-item" data-tab="sites" type="button">
+        <span class="nav-icon">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"/>
+            <line x1="3" y1="12" x2="21" y2="12"/>
+            <path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>
+          </svg>
+        </span>
+        <span class="nav-label">Sites</span>
+      </button>
+      <button class="nav-item" data-tab="history" type="button">
+        <span class="nav-icon">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="9"/>
+            <polyline points="12 7 12 12 15.5 14"/>
+          </svg>
+        </span>
+        <span class="nav-label">History</span>
+      </button>
+      <button class="nav-item" data-tab="settings" type="button">
+        <span class="nav-icon">
+          <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </span>
+        <span class="nav-label">Settings</span>
+      </button>
+    </nav>
+
+    <!-- Bottom Sheet Modal Root -->
+    <div id="sheetBackdrop" class="sheet-backdrop" hidden>
+      <div id="sheetContainer" class="sheet-panel" role="dialog" aria-modal="true">
+        <div class="sheet-handle"></div>
+        <div id="sheetContent"></div>
+      </div>
     </div>
-    <div id="topbar-actions"></div>
-  </header>
 
-  <main id="view"></main>
-
-  <nav id="tabbar" aria-label="Main">
-    <button data-tab="home" class="tab active" aria-label="Home">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10.5 12 3.8l8 6.7"/><path d="M6 9.5V20a1 1 0 0 0 1 1h3.4v-5.6h3.2V21H17a1 1 0 0 0 1-1V9.5"/></svg>
-      <span>Home</span>
-    </button>
-    <button data-tab="library" class="tab" aria-label="Library">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M7 3.8h10a1 1 0 0 1 1 1V21l-6-4.2L6 21V4.8a1 1 0 0 1 1-1Z"/></svg>
-      <span>Library</span>
-    </button>
-    <button data-tab="sites" class="tab" aria-label="My Sites">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.8"/><path d="M3.2 12h17.6"/><path d="M12 3.2c2.5 2.4 3.7 5.4 3.7 8.8s-1.2 6.4-3.7 8.8c-2.5-2.4-3.7-5.4-3.7-8.8S9.5 5.6 12 3.2Z"/></svg>
-      <span>My Sites</span>
-    </button>
-    <button data-tab="history" class="tab" aria-label="History">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 5.5A9 9 0 1 1 3.2 13"/><path d="M3.4 4.6v4.6h4.6"/><path d="M12 8v4.4l3 1.8"/></svg>
-      <span>History</span>
-    </button>
-  </nav>
-
-  <div id="toast" class="hidden" role="status"></div>
+    <!-- Toast -->
+    <div id="toast" class="toast" aria-live="polite"></div>
+  </div>
 
   <script src="app.js"></script>
 </body>

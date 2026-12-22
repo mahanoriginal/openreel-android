@@ -1,1191 +1,1163 @@
-"use strict";
-/* OpenReel UI: a personal website library.
- *
- * Add your own sites, open them inside the app through all their pages,
- * bookmark the exact page you are on (with its cover), and resume from
- * Library / Continue / History. No catalogs and no site scraping: every
- * site loads as itself in the native browser view. All data is local.
- */
 
-var LS_KEYS = {
-  sites: "openreel.sites.v1",
-  bookmarks: "openreel.siteBookmarks.v1",
-  history: "openreel.history.v1",
-  categories: "openreel.categories.v1",
-  adBlock: "openreel.adBlock.v1"
-};
-var HISTORY_CAP = 200;
+(function () {
+  "use strict";
 
-function lsGet(key, fallback) {
-  try {
-    var raw = localStorage.getItem(key);
-    var value = raw ? JSON.parse(raw) : fallback;
-    return Array.isArray(value) ? value : fallback;
-  } catch (e) { return fallback; }
-}
-function lsGetBool(key, fallback) {
-  try {
-    var raw = localStorage.getItem(key);
-    return raw == null ? fallback : JSON.parse(raw) === true;
-  } catch (e) { return fallback; }
-}
-function lsSet(key, value) {
-  try {
-    localStorage.setItem(key, JSON.stringify(value));
-    return true;
-  } catch (e) { return false; }
-}
+  const Native = window.OpenReelNative || null;
 
-var state = {
-  tab: "home",
-  sites: lsGet(LS_KEYS.sites, []),
-  bookmarks: lsGet(LS_KEYS.bookmarks, []),
-  history: lsGet(LS_KEYS.history, []),
-  categories: lsGet(LS_KEYS.categories, []),
-  adBlock: lsGetBool(LS_KEYS.adBlock, true),
-  libraryFilter: "all" // "all" | "none" | category id
-};
-
-var viewEl = document.getElementById("view");
-var toastEl = document.getElementById("toast");
-var toastTimer = null;
-
-function saveSites() { lsSet(LS_KEYS.sites, state.sites); }
-function saveBookmarks() { return lsSet(LS_KEYS.bookmarks, state.bookmarks); }
-function saveCategories() { lsSet(LS_KEYS.categories, state.categories); }
-function categoryName(id) {
-  var category = state.categories.find(function (c) { return c.id === id; });
-  return category ? category.name : "";
-}
-function saveHistory() { lsSet(LS_KEYS.history, state.history); }
-function syncAdBlockToNative() {
-  try {
-    if (window.AndroidBridge && window.AndroidBridge.setAdBlockEnabled) {
-      window.AndroidBridge.setAdBlockEnabled(state.adBlock);
+  let state = {
+    sites: [],
+    bookmarks: [],
+    categories: [],
+    history: [],
+    adReports: [],
+    settings: {
+      adBlockGlobal: true,
+      adBlockDisabledDomains: [],
+      autoUpdateLists: true,
+      desktopModeDefault: false,
+      onboardingDone: false
     }
-  } catch (e) {}
-}
-function setAdBlockEnabled(enabled) {
-  state.adBlock = enabled === true;
-  lsSet(LS_KEYS.adBlock, state.adBlock);
-  syncAdBlockToNative();
-  toast(state.adBlock ? "Ad blocker on" : "Ad blocker off");
-}
+  };
 
-function esc(value) {
-  return String(value == null ? "" : value)
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-function vibrate(ms) {
-  try {
-    if (window.AndroidBridge && window.AndroidBridge.vibrate) {
-      window.AndroidBridge.vibrate(ms);
+  let filterStatus = {
+    isUpdating: false,
+    totalRules: 0,
+    domainRules: 0,
+    urlRules: 0,
+    cosmeticRules: 0,
+    lists: []
+  };
+
+  let activeTab = "home";
+  let librarySearch = "";
+  let libraryCategory = "all";
+  let libraryGroupBy = "none"; // none | category | site
+  let historySearch = "";
+  let toastTimer = null;
+
+  const screenHost = document.getElementById("screenHost");
+  const sheetBackdrop = document.getElementById("sheetBackdrop");
+  const sheetContent = document.getElementById("sheetContent");
+  const toastEl = document.getElementById("toast");
+  const headerShieldBtn = document.getElementById("btnHeaderShield");
+  const headerShieldText = document.getElementById("headerShieldText");
+  const headerSubtitle = document.getElementById("headerSubtitle");
+
+  function esc(str) {
+    return String(str || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function showToast(msg) {
+    toastEl.textContent = msg;
+    toastEl.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2200);
+  }
+
+  function formatRelativeTime(ts) {
+    if (!ts) return "Never";
+    const diff = Date.now() - ts;
+    if (diff < 60000) return "Just now";
+    if (diff < 3600000) return Math.floor(diff / 60000) + "m ago";
+    if (diff < 86400000) return Math.floor(diff / 3600000) + "h ago";
+    return new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+  }
+
+  function formatDayGroup(ts) {
+    const d = new Date(ts);
+    const today = new Date();
+    const yesterday = new Date(Date.now() - 86400000);
+    if (d.toDateString() === today.toDateString()) return "Today";
+    if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+    return d.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+  }
+
+  function gradientForText(seed) {
+    const pairs = [
+      ["#252A41", "#141724"],
+      ["#2E223B", "#15121F"],
+      ["#1C2F38", "#101A21"],
+      ["#35261A", "#191310"],
+      ["#1E2E2B", "#101918"],
+      ["#2D1F2E", "#161118"]
+    ];
+    let h = 0;
+    const s = String(seed || "openreel");
+    for (let i = 0; i < s.length; i++) h = ((h << 5) - h) + s.charCodeAt(i);
+    const pair = pairs[Math.abs(h) % pairs.length];
+    return `linear-gradient(155deg, ${pair[0]}, ${pair[1]})`;
+  }
+
+  function loadState() {
+    if (Native) {
+      try {
+        state = JSON.parse(Native.getState());
+      } catch (e) {}
+      try {
+        filterStatus = JSON.parse(Native.getFilterStatus());
+      } catch (e) {}
     }
-  } catch (e) {}
-}
-function toast(message) {
-  toastEl.innerHTML = ICONS.check + "<span></span>";
-  toastEl.querySelector("span").textContent = message;
-  toastEl.classList.remove("hidden");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(function () { toastEl.classList.add("hidden"); }, 2400);
-}
-function uid(prefix) {
-  return prefix + "-" + Date.now() + "-" + Math.floor(Math.random() * 1000000);
-}
-function domainOf(url) {
-  try { return new URL(url).hostname.replace(/^www\./, ""); }
-  catch (e) { return String(url || ""); }
-}
-function normalizeSiteUrl(raw) {
-  var url = String(raw || "").trim();
-  if (!url) return null;
-  if (!/^https?:\/\//i.test(url)) url = "https://" + url;
-  try {
-    var parsed = new URL(url);
-    return parsed.hostname ? parsed.href : null;
-  } catch (e) { return null; }
-}
-function isRecordableUrl(url) {
-  return /^https?:\/\//i.test(String(url || ""));
-}
-function timeAgo(ts) {
-  var diff = Date.now() - Number(ts || 0);
-  if (!ts || diff < 0) return "";
-  var minutes = Math.floor(diff / 60000);
-  if (minutes < 1) return "just now";
-  if (minutes < 60) return minutes + "m ago";
-  var hours = Math.floor(minutes / 60);
-  if (hours < 24) return hours + "h ago";
-  var days = Math.floor(hours / 24);
-  if (days < 7) return days + "d ago";
-  return new Date(ts).toLocaleDateString();
-}
-/* Inline SVG icons (stroke style, currentColor). No emoji in the UI. */
-function svgIcon(paths) {
-  return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" ' +
-    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ' +
-    'aria-hidden="true">' + paths + "</svg>";
-}
-var ICONS = {
-  play: '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">' +
-    '<path d="M8 5.4v13.2c0 .9 1 1.5 1.8 1L20 13a1.2 1.2 0 0 0 0-2L9.8 4.4C9 3.9 8 4.5 8 5.4Z"/></svg>',
-  check: svgIcon('<path d="m4.5 12.5 5 5 10-11"/>'),
-  chevron: svgIcon('<path d="m9 5 7 7-7 7"/>'),
-  plus: svgIcon('<path d="M12 5v14M5 12h14"/>'),
-  pencil: svgIcon('<path d="M16.8 4.2a2.3 2.3 0 0 1 3.2 3.2L8.6 18.8 3.8 20l1.2-4.8Z"/>'),
-  trash: svgIcon('<path d="M4 7h16M9.5 7V4.8A.8.8 0 0 1 10.3 4h3.4a.8.8 0 0 1 .8.8V7m3 0-.8 12.2a1.6 1.6 0 0 1-1.6 1.5H8.9a1.6 1.6 0 0 1-1.6-1.5L6.5 7"/>'),
-  pin: svgIcon('<path d="M9 4h6l-1 6.5 3 3.5H7l3-3.5Z"/><path d="M12 14v6.5"/>'),
-  bookmark: svgIcon('<path d="M7 3.8h10a1 1 0 0 1 1 1V21l-6-4.2L6 21V4.8a1 1 0 0 1 1-1Z"/>'),
-  globe: svgIcon('<circle cx="12" cy="12" r="8.8"/><path d="M3.2 12h17.6"/><path d="M12 3.2c2.5 2.4 3.7 5.4 3.7 8.8s-1.2 6.4-3.7 8.8c-2.5-2.4-3.7-5.4-3.7-8.8S9.5 5.6 12 3.2Z"/>'),
-  clock: svgIcon('<circle cx="12" cy="12" r="8.8"/><path d="M12 7.5V12l3 1.8"/>'),
-  layers: svgIcon('<path d="m12 3.5 9 4.7-9 4.7-9-4.7Z"/><path d="m3.5 12.8 8.5 4.4 8.5-4.4"/><path d="m3.5 17.3 8.5 4.4 8.5-4.4"/>'),
-  image: svgIcon('<rect x="3.5" y="5" width="17" height="14" rx="2.5"/><circle cx="9" cy="10" r="1.8"/><path d="m5 17.5 4.8-4.3 3.2 2.8 2.7-2.2 3.3 3.2"/>'),
-  spark: svgIcon('<path d="M12 3.5 13.8 9l5.5 1.8-5.5 1.8L12 18.1l-1.8-5.5L4.7 10.8 10.2 9Z"/><path d="M18.8 15.8l.8 2.4 2.4.8-2.4.8-.8 2.4-.8-2.4-2.4-.8 2.4-.8Z"/>'),
-  shield: svgIcon('<path d="M12 3.5 5 6v5.5c0 4.4 2.9 7.4 7 9 4.1-1.6 7-4.6 7-9V6Z"/><path d="m9.2 11.8 2 2 3.8-4.2"/>'),
-  reel: svgIcon('<circle cx="12" cy="12" r="8.6"/><circle cx="12" cy="6.6" r="1.7"/><circle cx="16.7" cy="14.7" r="1.7"/><circle cx="7.3" cy="14.7" r="1.7"/>')
-};
-
-/* Deterministic warm gradient per label, so coverless items still look
- * like designed artwork instead of blank boxes. */
-function hueOf(label) {
-  var hash = 0;
-  var text = String(label || "?");
-  for (var i = 0; i < text.length; i++) {
-    hash = (hash * 31 + text.charCodeAt(i)) % 360;
-  }
-  return hash;
-}
-function fallbackStyle(label) {
-  var hue = hueOf(label);
-  return "background:linear-gradient(155deg,hsl(" + hue + ",62%,34%)," +
-    "hsl(" + ((hue + 46) % 360) + ",72%,17%))";
-}
-function coverHtml(cover, label, cls) {
-  var initial = esc(String(label || "?").trim().charAt(0).toUpperCase() || "?");
-  var fallback = '<div class="poster-fallback ' + (cls || "") +
-    '" style="' + fallbackStyle(label) + '"><span>' + initial + "</span></div>";
-  if (!cover) return fallback;
-  return '<img class="' + (cls || "") + '" loading="lazy" src="' + esc(cover) +
-    '" alt="" onerror="this.outerHTML=\'<div class=&quot;poster-fallback ' +
-    esc(cls || "") + '&quot; style=&quot;' + fallbackStyle(label) +
-    '&quot;><span>' + initial + '</span></div>\'">';
-}
-function emptyHtml(icon, title, body, actionHtml) {
-  return '<div class="empty"><div class="empty-icon">' + icon + "</div>" +
-    "<h3>" + esc(title) + "</h3><p>" + body + "</p>" +
-    (actionHtml || "") + "</div>";
-}
-/* Destructive-action confirmation as a bottom sheet. */
-function showConfirm(title, body, confirmLabel, onConfirm) {
-  var overlay = document.createElement("div");
-  overlay.className = "modal-overlay";
-  overlay.innerHTML = '<div class="modal"><div class="sheet-handle"></div>' +
-    '<div class="confirm-icon">' + ICONS.trash + "</div>" +
-    "<h3>" + esc(title) + '</h3><p class="modal-sub">' + esc(body) + "</p>" +
-    '<div class="actions">' +
-    '<button class="btn secondary" data-confirm-cancel>Keep it</button>' +
-    '<button class="btn danger-solid" data-confirm-yes>' +
-    esc(confirmLabel) + "</button></div></div>";
-  document.body.appendChild(overlay);
-  overlay.addEventListener("click", function (e) {
-    if (e.target === overlay) overlay.remove();
-  });
-  overlay.querySelector("[data-confirm-cancel]").addEventListener("click", function () {
-    overlay.remove();
-  });
-  overlay.querySelector("[data-confirm-yes]").addEventListener("click", function () {
-    overlay.remove();
-    onConfirm();
-  });
-}
-
-/* ------------------------------------------------------------------ */
-/* Opening pages in the native browser view                            */
-/* ------------------------------------------------------------------ */
-
-function siteContextFor(url, siteId, siteName) {
-  var domain = domainOf(url);
-  var site = null;
-  if (siteId) {
-    site = state.sites.find(function (s) { return s.id === siteId; }) || null;
-  }
-  if (!site) {
-    site = state.sites.find(function (s) { return domainOf(s.url) === domain; }) || null;
-  }
-  if (site && domainOf(site.url) === domain) {
-    return { siteId: site.id, siteName: site.name };
-  }
-  return { siteId: "", siteName: siteName && domainOf(url) === domainOf("https://" + siteName)
-    ? siteName : domain };
-}
-
-function openInBrowser(url, siteId, siteName, bookmarkId) {
-  if (!isRecordableUrl(url)) { toast("That page cannot be opened"); return; }
-  vibrate(15);
-  var context = siteContextFor(url, siteId, siteName);
-  syncAdBlockToNative();
-  if (window.AndroidBridge && window.AndroidBridge.openSite) {
-    window.AndroidBridge.openSite(
-      url, context.siteId, context.siteName, bookmarkId || ""
-    );
-  } else {
-    toast("In-app browser is only available in the Android app");
-  }
-}
-function openBookmark(bookmark) {
-  if (bookmark) {
-    openInBrowser(bookmark.url, bookmark.siteId, bookmark.siteName, bookmark.id);
-  }
-}
-function openHistoryEntry(entry) {
-  if (!entry) return;
-  var bookmark = state.bookmarks.find(function (b) { return b.url === entry.url; });
-  openInBrowser(entry.url, entry.siteId, entry.siteName, bookmark ? bookmark.id : "");
-}
-
-/* ------------------------------------------------------------------ */
-/* Native callbacks: page visits, history, auto-track, bookmarks       */
-/* ------------------------------------------------------------------ */
-
-function applyPageToBookmark(bookmark, payload, now) {
-  var changed = false;
-  if (payload.url && bookmark.url !== payload.url) {
-    bookmark.url = payload.url;
-    changed = true;
-  }
-  if (payload.title && !bookmark.customTitle && bookmark.title !== payload.title) {
-    bookmark.title = payload.title;
-    changed = true;
-  }
-  if (payload.cover && bookmark.autoCover !== payload.cover) {
-    bookmark.autoCover = payload.cover;
-    changed = true;
-  }
-  if (payload.cover && !bookmark.coverPinned &&
-      bookmark.cover !== payload.cover) {
-    bookmark.cover = payload.cover;
-    changed = true;
-  }
-  if (changed) bookmark.updatedAt = now;
-  return changed;
-}
-
-function recordHistory(payload, now) {
-  if (!isRecordableUrl(payload.url)) return;
-  var context = siteContextFor(payload.url, payload.siteId, payload.siteName);
-  var existing = state.history.find(function (entry) {
-    return entry.url === payload.url;
-  });
-  state.history = state.history.filter(function (entry) {
-    return entry.url !== payload.url;
-  });
-  state.history.unshift({
-    id: existing ? existing.id : uid("hist"),
-    url: payload.url,
-    title: payload.title || (existing && existing.title) || payload.url,
-    cover: payload.cover || (existing && existing.cover) || "",
-    siteId: context.siteId,
-    siteName: context.siteName,
-    visitedAt: now
-  });
-  if (state.history.length > HISTORY_CAP) {
-    state.history = state.history.slice(0, HISTORY_CAP);
-  }
-  saveHistory();
-}
-
-/* Called by native code whenever a browser page finishes loading, and
- * periodically while it stays open (so single-page sites that change
- * episode without a full reload are still tracked). Repeated identical
- * callbacks are harmless: history dedupes by URL and auto-track only
- * writes when something actually changed. */
-window.onNativePage = function (payloadJson) {
-  var payload;
-  try { payload = JSON.parse(payloadJson); } catch (e) { return; }
-  if (!payload || !isRecordableUrl(payload.url)) return;
-  var now = Date.now();
-  recordHistory(payload, now);
-  if (payload.bookmarkId) {
-    var bookmark = state.bookmarks.find(function (b) {
-      return b.id === payload.bookmarkId;
-    });
-    if (bookmark && bookmark.autoTrack !== false) {
-      if (applyPageToBookmark(bookmark, payload, now)) saveBookmarks();
+    updateHeader();
+    render();
+    if (!state.settings.onboardingDone) {
+      openOnboardingSheet();
     }
   }
-};
 
-/* Called by the native toolbar Bookmark / Update buttons. */
-window.onNativeBookmark = function (payloadJson) {
-  var payload;
-  try { payload = JSON.parse(payloadJson); } catch (e) { return; }
-  if (!payload || !isRecordableUrl(payload.url)) return;
-  var now = Date.now();
-  recordHistory(payload, now);
+  window.onNativeStateUpdated = function () {
+    if (Native) {
+      try { state = JSON.parse(Native.getState()); } catch (e) {}
+    }
+    updateHeader();
+    render();
+  };
 
-  var target = null;
-  if (payload.mode === "update" && payload.bookmarkId) {
-    target = state.bookmarks.find(function (b) {
-      return b.id === payload.bookmarkId;
-    }) || null;
-  }
-  if (!target) {
-    target = state.bookmarks.find(function (b) {
-      return b.url === payload.url;
-    }) || null;
-  }
-  if (target) {
-    applyPageToBookmark(target, payload, now);
-    target.updatedAt = now;
-  } else {
-    var context = siteContextFor(payload.url, payload.siteId, payload.siteName);
-    target = {
-      id: uid("bm"),
-      siteId: context.siteId,
-      siteName: context.siteName,
-      url: payload.url,
-      title: payload.title || payload.url,
-      cover: payload.cover || "",
-      autoCover: payload.cover || "",
-      coverPinned: false,
-      categoryId: "",
-      autoTrack: true,
-      customTitle: false,
-      addedAt: now,
-      updatedAt: now
+  window.onNativeFilterStatusUpdated = function () {
+    if (Native) {
+      try { filterStatus = JSON.parse(Native.getFilterStatus()); } catch (e) {}
+    }
+    updateHeader();
+    if (activeTab === "settings") render();
+  };
+
+  window.__openReelHandleBack = function () {
+    if (!sheetBackdrop.hidden) {
+      closeSheet();
+      return true;
+    }
+    if (activeTab !== "home") {
+      switchTab("home");
+      return true;
+    }
+    return false;
+  };
+
+  function updateHeader() {
+    const on = !!state.settings.adBlockGlobal;
+    headerShieldBtn.classList.toggle("off", !on);
+    headerShieldText.textContent = on ? "Shield ON" : "Shield OFF";
+    const subtitles = {
+      home: "Personal Cinema Library",
+      library: `${state.bookmarks.length} Saved Titles`,
+      sites: `${state.sites.length} Websites`,
+      history: `${state.history.length} Recent Pages`,
+      settings: `${(filterStatus.totalRules || 0).toLocaleString()} Shield Rules`
     };
-    state.bookmarks.unshift(target);
+    headerSubtitle.textContent = subtitles[activeTab] || "Personal Cinema Library";
   }
-  saveBookmarks();
-  /* From now on this browser session auto-tracks this bookmark, so
-   * moving to the next episode moves the Library entry with you. */
-  try {
-    if (window.AndroidBridge && window.AndroidBridge.setBookmarkContext) {
-      window.AndroidBridge.setBookmarkContext(target.id);
-    }
-  } catch (e) {}
-};
 
-/* ------------------------------------------------------------------ */
-/* Navigation                                                          */
-/* ------------------------------------------------------------------ */
+  function openSheet(html) {
+    sheetContent.innerHTML = html;
+    sheetBackdrop.hidden = false;
+  }
 
-function setTab(tab) {
-  state.tab = tab;
-  document.querySelectorAll(".tab").forEach(function (el) {
-    el.classList.toggle("active", el.dataset.tab === tab);
+  function closeSheet() {
+    sheetBackdrop.hidden = true;
+    sheetContent.innerHTML = "";
+  }
+
+  sheetBackdrop.addEventListener("click", (e) => {
+    if (e.target === sheetBackdrop) closeSheet();
   });
-  render();
-}
-document.querySelectorAll(".tab").forEach(function (el) {
-  el.addEventListener("click", function () { setTab(el.dataset.tab); });
-});
-window.handleAndroidBack = function () {
-  var modal = document.querySelector(".modal-overlay");
-  if (modal) { modal.remove(); return "HANDLED"; }
-  if (state.tab !== "home") { setTab("home"); return "HANDLED"; }
-  return "EXIT";
-};
 
-function render() {
-  if (state.tab === "library") renderLibrary();
-  else if (state.tab === "sites") renderSites();
-  else if (state.tab === "history") renderHistory();
-  else renderHome();
-  viewEl.scrollTop = 0;
-  viewEl.classList.remove("enter");
-  void viewEl.offsetWidth; /* restart the entrance animation */
-  viewEl.classList.add("enter");
-}
-
-/* ------------------------------------------------------------------ */
-/* Home: Continue, My Sites, Library, History                          */
-/* ------------------------------------------------------------------ */
-
-function continueItems() {
-  var items = [];
-  var seen = {};
-  state.bookmarks.slice()
-    .sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); })
-    .forEach(function (b) {
-      if (seen[b.url]) return;
-      seen[b.url] = true;
-      items.push({ kind: "bookmark", id: b.id, url: b.url, title: b.title,
-        cover: b.cover, siteName: b.siteName, at: b.updatedAt || b.addedAt,
-        category: b.categoryId ? categoryName(b.categoryId) : "" });
+  function switchTab(tab) {
+    activeTab = tab;
+    document.querySelectorAll(".nav-item").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === tab);
     });
-  state.history.forEach(function (entry) {
-    if (seen[entry.url]) return;
-    seen[entry.url] = true;
-    items.push({ kind: "history", id: entry.id, url: entry.url,
-      title: entry.title, cover: entry.cover, siteName: entry.siteName,
-      at: entry.visitedAt });
+    updateHeader();
+    render();
+    window.scrollTo({ top: 0, behavior: "instant" });
+  }
+
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
-  return items.sort(function (a, b) { return b.at - a.at; }).slice(0, 12);
-}
 
-function continueCardHtml(item) {
-  return '<div class="card" data-continue-kind="' + esc(item.kind) +
-    '" data-continue-id="' + esc(item.id) + '">' +
-    '<div class="poster">' +
-    coverHtml(item.cover, item.siteName || item.title, "") +
-    (item.category
-      ? '<span class="poster-chip">' + esc(item.category) + "</span>" : "") +
-    '<span class="poster-title">' + esc(item.title) + "</span>" +
-    '<span class="play-badge">' + ICONS.play + "</span></div>" +
-    '<div class="card-meta">' + esc(item.siteName || domainOf(item.url)) +
-    " · " + esc(timeAgo(item.at)) + "</div></div>";
-}
+  document.getElementById("btnHeaderAddSite").addEventListener("click", () => openAddSiteSheet());
+  headerShieldBtn.addEventListener("click", () => {
+    const next = !state.settings.adBlockGlobal;
+    if (Native) Native.updateSettings(JSON.stringify({ adBlockGlobal: next }));
+    state.settings.adBlockGlobal = next;
+    updateHeader();
+    showToast(next ? "Global Ad Shield enabled" : "Global Ad Shield paused");
+    if (activeTab === "settings") render();
+  });
 
-function bindContinue(container) {
-  container.querySelectorAll("[data-continue-id]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      if (el.dataset.continueKind === "bookmark") {
-        openBookmark(state.bookmarks.find(function (b) {
-          return b.id === el.dataset.continueId;
-        }));
-      } else {
-        openHistoryEntry(state.history.find(function (entry) {
-          return entry.id === el.dataset.continueId;
-        }));
+  function openInBrowser(url, bookmarkId) {
+    if (!url) return;
+    if (Native) {
+      Native.openUrl(url, bookmarkId || "");
+    } else {
+      window.open(url, "_blank");
+    }
+  }
+
+  function renderPosterCard(item, opts) {
+    const isBookmark = !!opts.isBookmark;
+    const title = item.title || item.domain || "Untitled";
+    const siteLabel = item.siteName || item.domain || "";
+    const monogram = (title.trim()[0] || "O").toUpperCase();
+    const coverHtml = item.coverUrl
+      ? `<img class="poster-img" src="${esc(item.coverUrl)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
+         <div class="poster-fallback" style="display:none;background:${gradientForText(title)}"><div class="poster-monogram">${esc(monogram)}</div></div>`
+      : `<div class="poster-fallback" style="background:${gradientForText(title)}"><div class="poster-monogram">${esc(monogram)}</div></div>`;
+
+    const menuBtn = isBookmark
+      ? `<button class="card-menu-btn" data-edit-bm="${esc(item.id)}" type="button" aria-label="Edit bookmark">
+           <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
+         </button>`
+      : "";
+
+    const trackHtml = isBookmark && item.autoTrack
+      ? `<span class="track-dot" title="Auto-tracking enabled"></span><span>Tracking</span>`
+      : `<span>${esc(formatRelativeTime(item.updatedAt || item.visitedAt))}</span>`;
+
+    return `
+      <div class="poster-card" data-open-url="${esc(item.url)}" data-open-bm="${isBookmark ? esc(item.id) : ""}">
+        ${coverHtml}
+        <div class="poster-overlay">
+          <div class="poster-top">
+            <span class="site-chip">${esc(siteLabel)}</span>
+            ${menuBtn}
+          </div>
+          <div class="poster-bottom">
+            <div class="poster-title">${esc(title)}</div>
+            <div class="poster-meta">${trackHtml}</div>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function renderHome() {
+    // Continue watching: merge recent bookmarks + history, dedupe by URL
+    const seen = new Set();
+    const continueItems = [];
+    const combined = [
+      ...state.bookmarks.map((b) => ({ ...b, _ts: b.updatedAt || b.createdAt, _isBm: true })),
+      ...state.history.map((h) => ({ ...h, _ts: h.visitedAt, _isBm: false }))
+    ].sort((a, b) => (b._ts || 0) - (a._ts || 0));
+
+    for (const it of combined) {
+      const key = (it.url || "").toLowerCase();
+      if (!seen.has(key)) {
+        seen.add(key);
+        continueItems.push(it);
       }
-    });
-  });
-}
-
-function sectionHeader(title, tab) {
-  return '<div class="section-head"><h2 class="row-title">' + esc(title) +
-    '</h2><button class="see-all" data-goto-tab="' + esc(tab) +
-    '">See all ' + ICONS.chevron + "</button></div>";
-}
-function bindSectionHeaders(container) {
-  container.querySelectorAll("[data-goto-tab]").forEach(function (el) {
-    el.addEventListener("click", function () { setTab(el.dataset.gotoTab); });
-  });
-}
-
-function renderHome() {
-  var isFresh = !state.sites.length && !state.bookmarks.length &&
-    !state.history.length;
-  if (isFresh) {
-    viewEl.innerHTML =
-      '<div class="hero"><div class="hero-icon">' + ICONS.reel + "</div>" +
-      "<h1>Your sites.<br>Your library. <em>Your place, kept.</em></h1>" +
-      "<p>Add the websites you watch on and they open inside OpenReel, " +
-      "through all their pages — popups and external-app redirects " +
-      "blocked. Bookmark the exact page you are on and OpenReel keeps " +
-      "it updated as you move to the next episode.</p>" +
-      '<button class="btn" data-goto-tab="sites">' + ICONS.plus +
-      "Add your first site</button></div>" +
-      '<div class="steps">' +
-      '<div class="step"><span class="step-num">1</span><div>' +
-      "<b>Add a site</b><span>Paste any website address in My Sites. " +
-      "It loads normally, exactly as itself.</span></div></div>" +
-      '<div class="step"><span class="step-num">2</span><div>' +
-      "<b>Bookmark your page</b><span>On the episode you are watching, " +
-      "tap Bookmark in the toolbar. It lands in your Library with " +
-      "its cover.</span></div></div>" +
-      '<div class="step"><span class="step-num">3</span><div>' +
-      "<b>Pick up where you left off</b><span>Auto-track follows you " +
-      "to the latest episode, so one tap in Library or Continue " +
-      "resumes the exact page.</span></div></div></div>";
-    bindSectionHeaders(viewEl);
-    return;
-  }
-
-  var html = '<div class="page-head"><div class="page-title">Welcome back</div>' +
-    '<div class="stat-row">' +
-    '<span class="stat-chip">' + ICONS.globe + "<b>" + state.sites.length +
-    "</b> sites</span>" +
-    '<span class="stat-chip">' + ICONS.bookmark + "<b>" +
-    state.bookmarks.length + "</b> in library</span>" +
-    '<span class="stat-chip">' + ICONS.clock + "<b>" + state.history.length +
-    "</b> in history</span></div></div>";
-  var cont = continueItems();
-  if (cont.length) {
-    html += '<h2 class="row-title">Continue</h2><div class="row">' +
-      cont.map(continueCardHtml).join("") + "</div>";
-  }
-  if (state.sites.length) {
-    html += sectionHeader("My Sites", "sites") + '<div class="row">' +
-      state.sites.map(function (site) {
-        return '<div class="card site-card" data-open-site="' + esc(site.id) + '">' +
-          '<div class="poster">' + coverHtml("", site.name, "") +
-          '<span class="poster-title">' + esc(site.name) + "</span></div>" +
-          '<div class="card-meta">' + esc(domainOf(site.url)) + "</div></div>";
-      }).join("") + "</div>";
-  }
-  if (state.bookmarks.length) {
-    html += sectionHeader("Library", "library") +
-      state.bookmarks.slice()
-        .sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); })
-        .slice(0, 3).map(bookmarkRowHtml).join("");
-  }
-  if (state.history.length) {
-    html += sectionHeader("History", "history") +
-      state.history.slice(0, 3).map(historyRowHtml).join("");
-  }
-  viewEl.innerHTML = html;
-  bindContinue(viewEl);
-  bindSectionHeaders(viewEl);
-  bindSiteOpeners(viewEl);
-  bindBookmarks(viewEl);
-  bindHistoryRows(viewEl);
-}
-
-/* ------------------------------------------------------------------ */
-/* My Sites                                                            */
-/* ------------------------------------------------------------------ */
-
-function bindSiteOpeners(container) {
-  container.querySelectorAll("[data-open-site]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      var site = state.sites.find(function (s) { return s.id === el.dataset.openSite; });
-      if (site) openInBrowser(site.url, site.id, site.name, "");
-    });
-  });
-}
-
-function renderSites() {
-  viewEl.innerHTML =
-    '<div class="page-head"><div class="page-title">My Sites</div>' +
-    '<p class="page-sub">Your personal sources. Each site loads normally ' +
-    "inside OpenReel, through all its pages and layers.</p></div>" +
-    '<div class="adblock-card">' +
-    '<label class="switch-row adblock-row"><span class="switch-text">' +
-    "<b>Ad blocker</b><span>Blocks ad networks, popunders, redirect " +
-    "hops and fake dialogs while you browse. The browser toolbar " +
-    "shows how many were blocked.</span></span>" +
-    '<span class="switch"><input type="checkbox" id="adblock-toggle"' +
-    (state.adBlock ? " checked" : "") +
-    '><span class="track"></span></span></label></div>' +
-    '<div class="hint-card">' + ICONS.shield +
-    "<span>Popups and external-app redirects are blocked while you " +
-    "browse. Tap <b>Bookmark</b> in the browser toolbar to save the " +
-    "exact page you are on to your Library.</span></div>" +
-    '<div class="search-box"><input id="site-url" type="url" ' +
-    'placeholder="example.com" autocomplete="off" autocapitalize="none">' +
-    '<button class="btn" id="site-add">' + ICONS.plus + "Add</button></div>" +
-    '<div id="site-list"></div>';
-
-  function addSite() {
-    var input = document.getElementById("site-url");
-    var url = normalizeSiteUrl(input.value);
-    if (!url) { toast("Enter a valid website address"); return; }
-    var existing = state.sites.find(function (s) { return s.url === url; });
-    if (existing) { toast("That site is already added"); return; }
-    state.sites.unshift({
-      id: uid("site"), name: domainOf(url), url: url, addedAt: Date.now()
-    });
-    saveSites();
-    toast("Site added");
-    renderSites();
-  }
-  document.getElementById("adblock-toggle").addEventListener("change", function (e) {
-    setAdBlockEnabled(e.target.checked);
-  });
-  document.getElementById("site-add").addEventListener("click", addSite);
-  document.getElementById("site-url").addEventListener("keydown", function (e) {
-    if (e.key === "Enter") addSite();
-  });
-
-  var listEl = document.getElementById("site-list");
-  if (!state.sites.length) {
-    listEl.innerHTML = emptyHtml(ICONS.globe, "No sites yet",
-      "Add your first website above — it becomes a personal source " +
-      "that opens inside OpenReel.");
-    return;
-  }
-  listEl.innerHTML = state.sites.map(function (site) {
-    var count = state.bookmarks.filter(function (b) {
-      return b.siteId === site.id;
-    }).length;
-    var initial = esc(site.name.trim().charAt(0).toUpperCase() || "?");
-    return '<div class="list-item"><div class="site-row">' +
-      '<div class="site-avatar" style="' + fallbackStyle(site.name) + '">' +
-      initial + '</div><div class="site-main">' +
-      '<div class="site-name">' + esc(site.name) + "</div>" +
-      '<div class="site-url">' + esc(domainOf(site.url)) + "</div>" +
-      (count
-        ? '<div class="tag-row"><span class="tag accent">' + ICONS.bookmark +
-          count + " bookmark" + (count === 1 ? "" : "s") + "</span></div>"
-        : "") +
-      '</div></div><div class="actions">' +
-      '<button class="btn small" data-open-site="' + esc(site.id) + '">' +
-      ICONS.play + "Open</button>" +
-      '<button class="btn secondary small" data-rename-site="' + esc(site.id) +
-      '">' + ICONS.pencil + "Rename</button>" +
-      '<button class="btn danger small" data-delete-site="' + esc(site.id) +
-      '">' + ICONS.trash + "Delete</button>" +
-      "</div></div>";
-  }).join("");
-
-  bindSiteOpeners(listEl);
-  listEl.querySelectorAll("[data-rename-site]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      var site = state.sites.find(function (s) { return s.id === el.dataset.renameSite; });
-      if (site) showRenameModal("Rename site", site.name, function (name) {
-        site.name = name;
-        state.bookmarks.forEach(function (b) {
-          if (b.siteId === site.id) b.siteName = name;
-        });
-        saveSites();
-        saveBookmarks();
-        renderSites();
-      });
-    });
-  });
-  listEl.querySelectorAll("[data-delete-site]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      var site = state.sites.find(function (x) {
-        return x.id === el.dataset.deleteSite;
-      });
-      if (!site) return;
-      showConfirm("Delete " + site.name + "?",
-        "The site is removed from My Sites. Its bookmarks and history " +
-        "are kept.", "Delete site", function () {
-          state.sites = state.sites.filter(function (x) {
-            return x.id !== site.id;
-          });
-          saveSites();
-          toast("Site deleted (bookmarks and history kept)");
-          renderSites();
-        });
-    });
-  });
-}
-
-/* ------------------------------------------------------------------ */
-/* Library                                                             */
-/* ------------------------------------------------------------------ */
-
-function bookmarkRowHtml(b) {
-  var auto = b.autoTrack !== false;
-  var category = b.categoryId ? categoryName(b.categoryId) : "";
-  return '<div class="bookmark-row">' +
-    '<div class="thumb" data-open-bookmark="' + esc(b.id) + '">' +
-    coverHtml(b.cover, b.siteName, "") + "</div>" +
-    '<div class="bookmark-main">' +
-    '<div class="bookmark-title" data-open-bookmark="' + esc(b.id) + '">' +
-    esc(b.title) + "</div>" +
-    '<div class="card-meta">' + esc(b.siteName || domainOf(b.url)) +
-    " · updated " + esc(timeAgo(b.updatedAt || b.addedAt)) + "</div>" +
-    '<div class="card-meta url-meta">' + esc(b.url) + "</div>" +
-    '<div class="tag-row">' +
-    (category
-      ? '<span class="tag accent">' + ICONS.layers + esc(category) + "</span>"
-      : "") +
-    (b.coverPinned
-      ? '<span class="tag pinned">' + ICONS.pin + "Manual cover</span>" : "") +
-    (auto ? '<span class="tag">' + ICONS.clock + "Auto-tracking</span>" : "") +
-    "</div>" +
-    '<div class="actions">' +
-    '<button class="btn small" data-open-bookmark="' + esc(b.id) + '">' +
-    ICONS.play + "Resume</button>" +
-    '<button class="btn secondary small" data-edit-bookmark="' + esc(b.id) +
-    '">' + ICONS.pencil + "Edit</button>" +
-    '<button class="btn danger small" data-delete-bookmark="' + esc(b.id) +
-    '">' + ICONS.trash + "Delete</button>" +
-    "</div>" +
-    '<label class="switch-row"><span class="switch-text">' +
-    "<b>Auto-track latest page</b>" +
-    "<span>Library follows you to the newest episode</span></span>" +
-    '<span class="switch"><input type="checkbox" data-autotrack="' +
-    esc(b.id) + '"' + (auto ? " checked" : "") +
-    '><span class="track"></span></span></label>' +
-    "</div></div>";
-}
-
-function bindBookmarks(container) {
-  container.querySelectorAll("[data-open-bookmark]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      openBookmark(state.bookmarks.find(function (b) {
-        return b.id === el.dataset.openBookmark;
-      }));
-    });
-  });
-  container.querySelectorAll("[data-edit-bookmark]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      var b = state.bookmarks.find(function (x) {
-        return x.id === el.dataset.editBookmark;
-      });
-      if (b) showBookmarkEditModal(b);
-    });
-  });
-  container.querySelectorAll("[data-delete-bookmark]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      var bookmark = state.bookmarks.find(function (x) {
-        return x.id === el.dataset.deleteBookmark;
-      });
-      if (!bookmark) return;
-      showConfirm("Delete this bookmark?",
-        "\u201C" + bookmark.title + "\u201D will be removed from your " +
-        "Library. Your history is not affected.", "Delete bookmark",
-        function () {
-          state.bookmarks = state.bookmarks.filter(function (x) {
-            return x.id !== bookmark.id;
-          });
-          saveBookmarks();
-          toast("Bookmark deleted");
-          render();
-        });
-    });
-  });
-  container.querySelectorAll("[data-autotrack]").forEach(function (el) {
-    el.addEventListener("change", function () {
-      var b = state.bookmarks.find(function (x) { return x.id === el.dataset.autotrack; });
-      if (!b) return;
-      b.autoTrack = el.checked;
-      saveBookmarks();
-      toast(el.checked
-        ? "Auto-track on: Library follows your latest page"
-        : "Auto-track off: bookmark stays on this page");
-    });
-  });
-}
-
-function libraryChipsHtml() {
-  function countFor(value) {
-    if (value === "all") return state.bookmarks.length;
-    if (value === "none") {
-      return state.bookmarks.filter(function (b) { return !b.categoryId; }).length;
+      if (continueItems.length >= 12) break;
     }
-    return state.bookmarks.filter(function (b) {
-      return b.categoryId === value;
-    }).length;
-  }
-  function chip(value, label) {
-    return '<button class="chip' +
-      (state.libraryFilter === value ? " active" : "") +
-      '" data-library-filter="' + esc(value) + '">' + esc(label) +
-      '<span class="count">' + countFor(value) + "</span></button>";
-  }
-  var html = '<div class="chip-row">' + chip("all", "All");
-  state.categories.forEach(function (category) {
-    html += chip(category.id, category.name);
-  });
-  html += chip("none", "Uncategorized");
-  html += '<button class="chip add" id="category-add">' + ICONS.plus +
-    "Category</button></div>";
-  var selected = state.categories.find(function (c) {
-    return c.id === state.libraryFilter;
-  });
-  if (selected) {
-    html += '<div class="category-actions">' +
-      '<button class="btn secondary small" id="category-rename">' +
-      ICONS.pencil + "Rename category</button>" +
-      '<button class="btn danger small" id="category-delete">' +
-      ICONS.trash + "Delete category</button>" +
-      "</div>";
-  }
-  return html;
-}
 
-function bindLibraryChips(container) {
-  container.querySelectorAll("[data-library-filter]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      state.libraryFilter = el.dataset.libraryFilter;
+    if (state.sites.length === 0 && state.bookmarks.length === 0 && state.history.length === 0) {
+      screenHost.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon">
+            <svg viewBox="0 0 24 24" width="28" height="28" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9"/>
+              <polygon points="10 8 16 12 10 16 10 8" fill="currentColor"/>
+            </svg>
+          </div>
+          <h2 class="empty-title">Welcome to OpenReel</h2>
+          <p class="empty-desc">Add the video websites you already use. OpenReel blocks ads, popups, and redirects while tracking your latest episodes.</p>
+          <button class="btn btn-primary" id="btnEmptyAddSite" type="button">Add Your First Website</button>
+        </div>
+      `;
+      document.getElementById("btnEmptyAddSite").addEventListener("click", () => openAddSiteSheet());
+      return;
+    }
+
+    let html = "";
+
+    // 1. Continue Watching Shelf
+    if (continueItems.length > 0) {
+      html += `
+        <section class="section">
+          <div class="section-header">
+            <h2 class="section-title">Continue Watching</h2>
+          </div>
+          <div class="shelf">
+            ${continueItems.map((it) => renderPosterCard(it, { isBookmark: it._isBm })).join("")}
+          </div>
+        </section>
+      `;
+    }
+
+    // 2. My Sites Shelf
+    html += `
+      <section class="section">
+        <div class="section-header">
+          <h2 class="section-title">My Sites <span class="count-pill">${state.sites.length}</span></h2>
+          <button class="link-btn" data-goto="sites" type="button">Manage</button>
+        </div>
+        <div class="shelf">
+          ${state.sites.map((s) => `
+            <div class="site-tile" data-open-url="${esc(s.url)}">
+              <div class="site-avatar" style="background:${esc(s.accentColor)}">
+                <span>${esc((s.name[0] || "S").toUpperCase())}</span>
+              </div>
+              <div class="site-name">${esc(s.name)}</div>
+              <div class="site-domain">${esc(s.domain)}</div>
+            </div>
+          `).join("")}
+          <div class="site-tile" id="tileQuickAddSite" style="border-style:dashed;">
+            <div class="site-avatar" style="background:var(--bg-interactive);color:var(--accent);">+</div>
+            <div class="site-name">Add Site</div>
+            <div class="site-domain">Any URL</div>
+          </div>
+        </div>
+      </section>
+    `;
+
+    // 3. Library Shelf
+    if (state.bookmarks.length > 0) {
+      html += `
+        <section class="section">
+          <div class="section-header">
+            <h2 class="section-title">Library <span class="count-pill">${state.bookmarks.length}</span></h2>
+            <button class="link-btn" data-goto="library" type="button">View All</button>
+          </div>
+          <div class="shelf">
+            ${state.bookmarks.slice(0, 12).map((b) => renderPosterCard(b, { isBookmark: true })).join("")}
+          </div>
+        </section>
+      `;
+    }
+
+    // 4. Recent History Shelf
+    if (state.history.length > 0) {
+      html += `
+        <section class="section">
+          <div class="section-header">
+            <h2 class="section-title">Recent History</h2>
+            <button class="link-btn" data-goto="history" type="button">See All</button>
+          </div>
+          <div class="shelf">
+            ${state.history.slice(0, 10).map((h) => renderPosterCard(h, { isBookmark: false })).join("")}
+          </div>
+        </section>
+      `;
+    }
+
+    screenHost.innerHTML = html;
+    bindCommonCardEvents();
+    const quickAdd = document.getElementById("tileQuickAddSite");
+    if (quickAdd) quickAdd.addEventListener("click", () => openAddSiteSheet());
+  }
+
+  function renderLibrary() {
+    const q = librarySearch.trim().toLowerCase();
+    const filtered = state.bookmarks.filter((b) => {
+      if (libraryCategory !== "all") {
+        if (libraryCategory === "uncategorized") {
+          if (b.categoryId) return false;
+        } else if (b.categoryId !== libraryCategory) {
+          return false;
+        }
+      }
+      if (q) {
+        return (b.title || "").toLowerCase().includes(q) ||
+          (b.siteName || "").toLowerCase().includes(q) ||
+          (b.domain || "").toLowerCase().includes(q);
+      }
+      return true;
+    });
+
+    const catCounts = {};
+    let uncatCount = 0;
+    for (const b of state.bookmarks) {
+      if (b.categoryId) catCounts[b.categoryId] = (catCounts[b.categoryId] || 0) + 1;
+      else uncatCount++;
+    }
+
+    let contentHtml = "";
+    if (filtered.length === 0) {
+      contentHtml = `
+        <div class="empty-state">
+          <div class="empty-icon">
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z"/>
+            </svg>
+          </div>
+          <h3 class="empty-title">${state.bookmarks.length === 0 ? "Your Library is Empty" : "No Matching Titles"}</h3>
+          <p class="empty-desc">${state.bookmarks.length === 0 ? "Open a site and tap the Bookmark icon in the browser toolbar to save and auto-track shows." : "Try another search term or category filter."}</p>
+          ${state.bookmarks.length === 0 ? `<button class="btn btn-primary" data-goto="sites" type="button">Open My Sites</button>` : ""}
+        </div>
+      `;
+    } else if (libraryGroupBy === "category") {
+      const catMap = new Map(state.categories.map((c) => [c.id, c.name]));
+      const groups = new Map();
+      for (const b of filtered) {
+        const key = b.categoryId ? (catMap.get(b.categoryId) || "Uncategorized") : "Uncategorized";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(b);
+      }
+      for (const [gName, items] of groups.entries()) {
+        contentHtml += `
+          <div class="section">
+            <div class="section-header"><h3 class="section-title">${esc(gName)} <span class="count-pill">${items.length}</span></h3></div>
+            <div class="poster-grid">${items.map((b) => renderPosterCard(b, { isBookmark: true })).join("")}</div>
+          </div>
+        `;
+      }
+    } else if (libraryGroupBy === "site") {
+      const groups = new Map();
+      for (const b of filtered) {
+        const key = b.siteName || b.domain || "Other";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(b);
+      }
+      for (const [gName, items] of groups.entries()) {
+        contentHtml += `
+          <div class="section">
+            <div class="section-header"><h3 class="section-title">${esc(gName)} <span class="count-pill">${items.length}</span></h3></div>
+            <div class="poster-grid">${items.map((b) => renderPosterCard(b, { isBookmark: true })).join("")}</div>
+          </div>
+        `;
+      }
+    } else {
+      contentHtml = `<div class="poster-grid">${filtered.map((b) => renderPosterCard(b, { isBookmark: true })).join("")}</div>`;
+    }
+
+    screenHost.innerHTML = `
+      <div class="search-box">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="var(--text-muted)" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="inpLibSearch" type="search" placeholder="Search bookmarks..." value="${esc(librarySearch)}" />
+      </div>
+
+      <div class="chip-row">
+        <button class="chip ${libraryCategory === "all" ? "active" : ""}" data-cat="all" type="button">All (${state.bookmarks.length})</button>
+        ${state.categories.map((c) => `
+          <button class="chip ${libraryCategory === c.id ? "active" : ""}" data-cat="${esc(c.id)}" type="button">${esc(c.name)} (${catCounts[c.id] || 0})</button>
+        `).join("")}
+        ${uncatCount > 0 ? `<button class="chip ${libraryCategory === "uncategorized" ? "active" : ""}" data-cat="uncategorized" type="button">Uncategorized (${uncatCount})</button>` : ""}
+        <button class="chip" id="btnManageCats" type="button" style="border-style:dashed;color:var(--accent);">+ Categories</button>
+      </div>
+
+      <div class="section-header">
+        <div class="segmented">
+          <button class="${libraryGroupBy === "none" ? "active" : ""}" data-group="none" type="button">Grid</button>
+          <button class="${libraryGroupBy === "category" ? "active" : ""}" data-group="category" type="button">By Category</button>
+          <button class="${libraryGroupBy === "site" ? "active" : ""}" data-group="site" type="button">By Site</button>
+        </div>
+        <span class="count-pill">${filtered.length} shown</span>
+      </div>
+
+      ${contentHtml}
+    `;
+
+    const searchInp = document.getElementById("inpLibSearch");
+    searchInp.addEventListener("input", (e) => {
+      librarySearch = e.target.value;
       renderLibrary();
+      const el = document.getElementById("inpLibSearch");
+      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
     });
-  });
-  var add = document.getElementById("category-add");
-  if (add) add.addEventListener("click", function () {
-    showRenameModal("New category", "", function (name) {
-      var category = findOrCreateCategory(name);
-      state.libraryFilter = category.id;
-      renderLibrary();
-    });
-  });
-  var rename = document.getElementById("category-rename");
-  if (rename) rename.addEventListener("click", function () {
-    var category = state.categories.find(function (c) {
-      return c.id === state.libraryFilter;
-    });
-    if (category) showRenameModal("Rename category", category.name, function (name) {
-      category.name = name;
-      saveCategories();
-      renderLibrary();
-    });
-  });
-  var del = document.getElementById("category-delete");
-  if (del) del.addEventListener("click", function () {
-    var category = state.categories.find(function (c) {
-      return c.id === state.libraryFilter;
-    });
-    if (!category) return;
-    showConfirm("Delete \u201C" + category.name + "\u201D?",
-      "The category is removed. Its bookmarks are kept and become " +
-      "uncategorized.", "Delete category", function () {
-        state.categories = state.categories.filter(function (c) {
-          return c.id !== category.id;
-        });
-        state.bookmarks.forEach(function (b) {
-          if (b.categoryId === category.id) b.categoryId = "";
-        });
-        saveCategories();
-        saveBookmarks();
-        state.libraryFilter = "all";
-        toast("Category deleted (bookmarks kept)");
+
+    screenHost.querySelectorAll("[data-cat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        libraryCategory = btn.dataset.cat;
         renderLibrary();
       });
-  });
-}
-
-function findOrCreateCategory(name) {
-  var clean = String(name || "").trim();
-  var existing = state.categories.find(function (c) {
-    return c.name.toLowerCase() === clean.toLowerCase();
-  });
-  if (existing) return existing;
-  var category = { id: uid("cat"), name: clean };
-  state.categories.push(category);
-  saveCategories();
-  return category;
-}
-
-function renderLibrary() {
-  var header = '<div class="page-head"><div class="page-title">Library</div>' +
-    '<p class="page-sub">Everything you bookmarked, always pointing at ' +
-    "the latest page you reached.</p></div>" + libraryChipsHtml();
-  if (!state.bookmarks.length) {
-    viewEl.innerHTML = header + emptyHtml(ICONS.bookmark,
-      "No bookmarks yet",
-      "Open a site from My Sites, go to the page you want to keep — " +
-      "like the latest episode — and tap Bookmark in the browser toolbar.",
-      '<br><button class="btn" data-goto-tab="sites">' + ICONS.globe +
-      "Go to My Sites</button>");
-    bindSectionHeaders(viewEl);
-    bindLibraryChips(viewEl);
-    return;
-  }
-  var visible = state.bookmarks.filter(function (b) {
-    if (state.libraryFilter === "all") return true;
-    if (state.libraryFilter === "none") return !b.categoryId;
-    return b.categoryId === state.libraryFilter;
-  });
-  if (!visible.length) {
-    viewEl.innerHTML = header + emptyHtml(ICONS.layers,
-      "Nothing in this category yet",
-      "Use Edit on any bookmark to assign it to this category.");
-    bindLibraryChips(viewEl);
-    return;
-  }
-  var groups = {};
-  var order = [];
-  visible.slice()
-    .sort(function (a, b) { return (b.updatedAt || 0) - (a.updatedAt || 0); })
-    .forEach(function (b) {
-      var key = b.siteName || domainOf(b.url);
-      if (!groups[key]) { groups[key] = []; order.push(key); }
-      groups[key].push(b);
     });
-  viewEl.innerHTML = header +
-    order.map(function (siteName) {
-      return '<h2 class="row-title group-title">' + esc(siteName) + "</h2>" +
-        groups[siteName].map(bookmarkRowHtml).join("");
-    }).join("");
-  bindLibraryChips(viewEl);
-  bindBookmarks(viewEl);
-}
 
-/* ------------------------------------------------------------------ */
-/* History                                                             */
-/* ------------------------------------------------------------------ */
-
-function historyRowHtml(entry) {
-  return '<div class="bookmark-row">' +
-    '<div class="thumb" data-open-history="' + esc(entry.id) + '">' +
-    coverHtml(entry.cover, entry.siteName, "") + "</div>" +
-    '<div class="bookmark-main">' +
-    '<div class="bookmark-title" data-open-history="' + esc(entry.id) + '">' +
-    esc(entry.title) + "</div>" +
-    '<div class="card-meta">' + esc(entry.siteName || domainOf(entry.url)) +
-    " · " + esc(timeAgo(entry.visitedAt)) + "</div>" +
-    '<div class="card-meta url-meta">' + esc(entry.url) + "</div>" +
-    '<div class="actions">' +
-    '<button class="btn small" data-open-history="' + esc(entry.id) + '">' +
-    ICONS.play + "Open</button>" +
-    '<button class="btn danger small" data-delete-history="' + esc(entry.id) +
-    '">' + ICONS.trash + "Remove</button>" +
-    "</div></div></div>";
-}
-
-function bindHistoryRows(container) {
-  container.querySelectorAll("[data-open-history]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      openHistoryEntry(state.history.find(function (entry) {
-        return entry.id === el.dataset.openHistory;
-      }));
-    });
-  });
-  container.querySelectorAll("[data-delete-history]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      state.history = state.history.filter(function (entry) {
-        return entry.id !== el.dataset.deleteHistory;
+    screenHost.querySelectorAll("[data-group]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        libraryGroupBy = btn.dataset.group;
+        renderLibrary();
       });
-      saveHistory();
-      toast("History entry deleted");
-      render();
     });
-  });
-}
 
-function dayLabel(ts) {
-  var date = new Date(ts);
-  var today = new Date();
-  var yesterday = new Date(today.getTime() - 86400000);
-  function sameDay(a, b) {
-    return a.getFullYear() === b.getFullYear() &&
-      a.getMonth() === b.getMonth() && a.getDate() === b.getDate();
+    document.getElementById("btnManageCats").addEventListener("click", () => openCategoriesSheet());
+    bindCommonCardEvents();
   }
-  if (sameDay(date, today)) return "Today";
-  if (sameDay(date, yesterday)) return "Yesterday";
-  return date.toLocaleDateString();
-}
 
-function renderHistory() {
-  if (!state.history.length) {
-    viewEl.innerHTML =
-      '<div class="page-head"><div class="page-title">History</div></div>' +
-      emptyHtml(ICONS.clock, "Nothing here yet",
-        "Pages you open inside OpenReel are recorded here automatically, " +
-        "so you can jump straight back to any of them.");
-    return;
+  function renderSites() {
+    if (state.sites.length === 0) {
+      screenHost.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon">
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="9"/><line x1="3" y1="12" x2="21" y2="12"/>
+            </svg>
+          </div>
+          <h3 class="empty-title">No Websites Added Yet</h3>
+          <p class="empty-desc">Add any streaming or video website you use. Nothing is preloaded — everything stays private on your device.</p>
+          <button class="btn btn-primary" id="btnSitesEmptyAdd" type="button">Add Website</button>
+        </div>
+      `;
+      document.getElementById("btnSitesEmptyAdd").addEventListener("click", () => openAddSiteSheet());
+      return;
+    }
+
+    screenHost.innerHTML = `
+      <div class="section-header">
+        <h2 class="section-title">My Websites</h2>
+        <button class="btn btn-primary" id="btnSitesAdd" type="button" style="min-height:38px;padding:0 14px;font-size:13px;">+ Add Site</button>
+      </div>
+      <div class="sites-grid">
+        ${state.sites.map((s) => `
+          <div class="site-card-full" data-open-url="${esc(s.url)}">
+            <div class="site-avatar" style="background:${esc(s.accentColor)}">
+              <span>${esc((s.name[0] || "S").toUpperCase())}</span>
+            </div>
+            <div style="flex:1;min-width:0;">
+              <div class="site-name">${esc(s.name)}</div>
+              <div class="site-domain">${esc(s.domain)}</div>
+            </div>
+            <button class="card-menu-btn" data-edit-site="${esc(s.id)}" type="button" aria-label="Edit site">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>
+            </button>
+          </div>
+        `).join("")}
+      </div>
+    `;
+
+    document.getElementById("btnSitesAdd").addEventListener("click", () => openAddSiteSheet());
+    screenHost.querySelectorAll("[data-edit-site]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const site = state.sites.find((s) => s.id === btn.dataset.editSite);
+        if (site) openEditSiteSheet(site);
+      });
+    });
+    bindCommonCardEvents();
   }
-  var groups = {};
-  var order = [];
-  state.history.forEach(function (entry) {
-    var key = dayLabel(entry.visitedAt);
-    if (!groups[key]) { groups[key] = []; order.push(key); }
-    groups[key].push(entry);
-  });
-  viewEl.innerHTML =
-    '<div class="section-head"><div><div class="page-title">History</div>' +
-    '<p class="page-sub">Every page you opened, newest first.</p></div>' +
-    '<button class="btn danger small" id="history-clear">' + ICONS.trash +
-    "Clear all</button></div>" +
-    order.map(function (day) {
-      return '<h2 class="row-title group-title">' + esc(day) + "</h2>" +
-        groups[day].map(historyRowHtml).join("");
-    }).join("");
-  bindHistoryRows(viewEl);
-  document.getElementById("history-clear").addEventListener("click", function () {
-    showConfirm("Clear all history?",
-      "Every recorded page is removed. Your Library bookmarks are " +
-      "not affected.", "Clear history", function () {
-        state.history = [];
-        saveHistory();
-        toast("History cleared");
+
+  function renderHistory() {
+    const q = historySearch.trim().toLowerCase();
+    const filtered = state.history.filter((h) => {
+      if (!q) return true;
+      return (h.title || "").toLowerCase().includes(q) ||
+        (h.siteName || "").toLowerCase().includes(q) ||
+        (h.domain || "").toLowerCase().includes(q);
+    });
+
+    if (state.history.length === 0) {
+      screenHost.innerHTML = `
+        <div class="empty-state">
+          <div class="empty-icon">
+            <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>
+            </svg>
+          </div>
+          <h3 class="empty-title">No Browsing History</h3>
+          <p class="empty-desc">Pages you watch inside OpenReel are automatically recorded here so you can jump back in anytime.</p>
+          <button class="btn btn-primary" data-goto="sites" type="button">Browse My Sites</button>
+        </div>
+      `;
+      bindCommonCardEvents();
+      return;
+    }
+
+    const groups = new Map();
+    for (const h of filtered) {
+      const day = formatDayGroup(h.visitedAt);
+      if (!groups.has(day)) groups.set(day, []);
+      groups.get(day).push(h);
+    }
+
+    let listHtml = "";
+    for (const [day, items] of groups.entries()) {
+      listHtml += `<div class="day-heading">${esc(day)}</div>`;
+      for (const h of items) {
+        const timeStr = new Date(h.visitedAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+        const thumb = h.coverUrl
+          ? `<div class="history-thumb"><img src="${esc(h.coverUrl)}" alt="" loading="lazy" onerror="this.remove();" /></div>`
+          : `<div class="history-thumb" style="background:${gradientForText(h.title)}">${esc((h.title[0] || "H").toUpperCase())}</div>`;
+        listHtml += `
+          <div class="history-row" data-open-url="${esc(h.url)}">
+            ${thumb}
+            <div class="history-info">
+              <div class="history-title">${esc(h.title)}</div>
+              <div class="history-sub">${esc(h.siteName || h.domain)} · ${esc(timeStr)}</div>
+            </div>
+            <button class="icon-btn" style="width:36px;height:36px;" data-del-hist="${esc(h.id)}" type="button" aria-label="Delete history item">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+            </button>
+          </div>
+        `;
+      }
+    }
+
+    screenHost.innerHTML = `
+      <div class="section-header">
+        <div class="search-box" style="flex:1;margin:0 10px 0 0;">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="var(--text-muted)" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+          <input id="inpHistSearch" type="search" placeholder="Search history..." value="${esc(historySearch)}" />
+        </div>
+        <button class="btn btn-danger" id="btnClearHistory" type="button" style="min-height:46px;padding:0 14px;font-size:13px;">Clear</button>
+      </div>
+      ${listHtml || `<p style="color:var(--text-secondary);text-align:center;margin-top:32px;">No matching history entries.</p>`}
+    `;
+
+    const inp = document.getElementById("inpHistSearch");
+    inp.addEventListener("input", (e) => {
+      historySearch = e.target.value;
+      renderHistory();
+      const el = document.getElementById("inpHistSearch");
+      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+    });
+
+    document.getElementById("btnClearHistory").addEventListener("click", () => {
+      if (Native) Native.clearHistory();
+      state.history = [];
+      showToast("History cleared");
+      renderHistory();
+    });
+
+    screenHost.querySelectorAll("[data-del-hist]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.delHist;
+        if (Native) Native.deleteHistory(id);
+        state.history = state.history.filter((x) => x.id !== id);
         renderHistory();
       });
-  });
-}
-
-/* ------------------------------------------------------------------ */
-/* Bookmark edit: title, category, manual (pinned) cover               */
-/* ------------------------------------------------------------------ */
-
-function seenCovers() {
-  var covers = [];
-  var seen = {};
-  function add(cover) {
-    if (cover && !seen[cover]) { seen[cover] = true; covers.push(cover); }
-  }
-  state.bookmarks.forEach(function (b) { add(b.cover); add(b.autoCover); });
-  state.history.forEach(function (entry) { add(entry.cover); });
-  return covers.slice(0, 24);
-}
-
-function showBookmarkEditModal(bookmark) {
-  var pendingCover = bookmark.cover || "";
-  var pendingPinned = !!bookmark.coverPinned;
-  var overlay = document.createElement("div");
-  overlay.className = "modal-overlay";
-  var options = '<option value="">No category</option>' +
-    state.categories.map(function (category) {
-      return '<option value="' + esc(category.id) + '"' +
-        (bookmark.categoryId === category.id ? " selected" : "") + ">" +
-        esc(category.name) + "</option>";
-    }).join("");
-  var covers = seenCovers();
-  overlay.innerHTML =
-    '<div class="modal edit-modal"><div class="sheet-handle"></div>' +
-    "<h3>Edit bookmark</h3>" +
-    '<p class="modal-sub">' + esc(bookmark.siteName || domainOf(bookmark.url)) +
-    " · updated " + esc(timeAgo(bookmark.updatedAt || bookmark.addedAt)) + "</p>" +
-    '<label class="field-label">Title</label>' +
-    '<input id="edit-title" type="text" value="' + esc(bookmark.title) + '">' +
-    '<label class="field-label">Category</label>' +
-    '<select id="edit-category">' + options + "</select>" +
-    '<div style="height:9px"></div>' +
-    '<input id="edit-new-category" type="text" ' +
-    'placeholder="…or type a new category">' +
-    '<label class="field-label">Cover</label>' +
-    '<div class="cover-edit">' +
-    '<div class="cover-preview" id="edit-cover-preview"></div>' +
-    '<div class="cover-options">' +
-    '<div class="search-box"><input id="edit-cover-url" type="url" ' +
-    'placeholder="Paste image URL"><button class="btn secondary small" ' +
-    'id="edit-cover-use-url">Use</button></div>' +
-    '<label class="btn secondary small file-btn">' + ICONS.image +
-    "Pick from gallery" +
-    '<input id="edit-cover-file" type="file" accept="image/*" hidden></label>' +
-    '<button class="btn ghost small" id="edit-cover-auto">' +
-    "Reset to auto cover</button>" +
-    "</div></div>" +
-    (covers.length
-      ? '<label class="field-label">Or pick a cover you have seen</label>' +
-        '<div class="cover-grid">' + covers.map(function (cover, i) {
-            return '<img data-seen-cover="' + i + '" src="' + esc(cover) +
-              '" alt="" onerror="this.remove()">';
-          }).join("") + "</div>"
-      : "") +
-    '<label class="switch-row"><span class="switch-text">' +
-    "<b>Auto-track latest page</b>" +
-    "<span>When on, this bookmark follows you to the newest page " +
-    "you reach. A manual cover stays pinned either way.</span></span>" +
-    '<span class="switch"><input type="checkbox" id="edit-autotrack"' +
-    (bookmark.autoTrack !== false ? " checked" : "") +
-    '><span class="track"></span></span></label>' +
-    '<div class="actions">' +
-    '<button class="btn secondary" id="edit-cancel">Cancel</button>' +
-    '<button class="btn" id="edit-save">' + ICONS.check + "Save changes</button>" +
-    "</div></div>";
-  document.body.appendChild(overlay);
-
-  var preview = overlay.querySelector("#edit-cover-preview");
-  function refreshPreview() {
-    preview.innerHTML = '<div class="preview-frame">' +
-      coverHtml(pendingCover, bookmark.siteName, "preview-cover") + "</div>" +
-      '<div class="card-meta">' +
-      (pendingPinned
-        ? "Manual cover — pinned, auto-track will not overwrite it"
-        : "Auto cover from the page") + "</div>";
-  }
-  refreshPreview();
-
-  overlay.querySelector("#edit-cover-use-url").addEventListener("click", function () {
-    var url = overlay.querySelector("#edit-cover-url").value.trim();
-    if (!/^https?:\/\//i.test(url)) {
-      toast("Paste a valid image URL");
-      return;
-    }
-    pendingCover = url;
-    pendingPinned = true;
-    refreshPreview();
-  });
-
-  overlay.querySelector("#edit-cover-file").addEventListener("change", function (e) {
-    var file = e.target.files && e.target.files[0];
-    if (!file) return;
-    var reader = new FileReader();
-    reader.onload = function () {
-      var img = new Image();
-      img.onload = function () {
-        var scale = Math.min(1, 400 / img.width);
-        var canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(img.width * scale));
-        canvas.height = Math.max(1, Math.round(img.height * scale));
-        canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-        pendingCover = canvas.toDataURL("image/jpeg", 0.82);
-        pendingPinned = true;
-        refreshPreview();
-      };
-      img.onerror = function () { toast("Could not read that image"); };
-      img.src = reader.result;
-    };
-    reader.onerror = function () { toast("Could not read that image"); };
-    reader.readAsDataURL(file);
-  });
-
-  overlay.querySelectorAll("[data-seen-cover]").forEach(function (el) {
-    el.addEventListener("click", function () {
-      pendingCover = covers[Number(el.dataset.seenCover)];
-      pendingPinned = true;
-      refreshPreview();
     });
-  });
 
-  overlay.querySelector("#edit-cover-auto").addEventListener("click", function () {
-    pendingPinned = false;
-    pendingCover = bookmark.autoCover || bookmark.cover || "";
-    refreshPreview();
-    toast("Cover reset to auto");
-  });
-
-  overlay.addEventListener("click", function (e) {
-    if (e.target === overlay) overlay.remove();
-  });
-  overlay.querySelector("#edit-cancel").addEventListener("click", function () {
-    overlay.remove();
-  });
-  overlay.querySelector("#edit-save").addEventListener("click", function () {
-    var title = overlay.querySelector("#edit-title").value.trim();
-    if (title && title !== bookmark.title) {
-      bookmark.title = title;
-      bookmark.customTitle = true;
-    }
-    var newCategory = overlay.querySelector("#edit-new-category").value.trim();
-    if (newCategory) {
-      bookmark.categoryId = findOrCreateCategory(newCategory).id;
-    } else {
-      bookmark.categoryId = overlay.querySelector("#edit-category").value;
-    }
-    bookmark.cover = pendingCover;
-    bookmark.coverPinned = pendingPinned;
-    bookmark.autoTrack =
-      overlay.querySelector("#edit-autotrack").checked;
-    if (!saveBookmarks()) {
-      toast("Storage is full — try a smaller cover image");
-      return;
-    }
-    overlay.remove();
-    toast("Bookmark updated");
-    render();
-  });
-}
-
-/* ------------------------------------------------------------------ */
-/* Rename modal                                                        */
-/* ------------------------------------------------------------------ */
-
-function showRenameModal(heading, current, onSave) {
-  var overlay = document.createElement("div");
-  overlay.className = "modal-overlay";
-  overlay.innerHTML = '<div class="modal"><div class="sheet-handle"></div>' +
-    "<h3>" + esc(heading) + "</h3>" +
-    '<label class="field-label">Name</label>' +
-    '<input id="rename-input" type="text" value="' + esc(current) + '">' +
-    '<div class="actions">' +
-    '<button class="btn secondary" id="rename-cancel">Cancel</button>' +
-    '<button class="btn" id="rename-save">' + ICONS.check +
-    "Save</button></div></div>";
-  document.body.appendChild(overlay);
-  var input = overlay.querySelector("#rename-input");
-  input.focus();
-  input.select();
-  overlay.addEventListener("click", function (e) {
-    if (e.target === overlay) overlay.remove();
-  });
-  overlay.querySelector("#rename-cancel").addEventListener("click", function () {
-    overlay.remove();
-  });
-  function save() {
-    var name = input.value.trim();
-    overlay.remove();
-    if (name) onSave(name);
+    bindCommonCardEvents();
   }
-  overlay.querySelector("#rename-save").addEventListener("click", save);
-  input.addEventListener("keydown", function (e) {
-    if (e.key === "Enter") save();
-  });
-}
 
-/* ------------------------------------------------------------------ */
-/* Boot                                                                */
-/* ------------------------------------------------------------------ */
+  function renderSettings() {
+    const s = state.settings;
+    const lists = filterStatus.lists || [];
+    const disabledDomains = s.adBlockDisabledDomains || [];
 
-syncAdBlockToNative();
-render();
+    screenHost.innerHTML = `
+      <div class="card">
+        <h3 class="card-title">Ad Shield Engine</h3>
+        <div class="stat-grid">
+          <div class="stat-box">
+            <div class="stat-val">${(filterStatus.domainRules || 0).toLocaleString()}</div>
+            <div class="stat-lbl">Domains</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-val">${(filterStatus.urlRules || 0).toLocaleString()}</div>
+            <div class="stat-lbl">URL Rules</div>
+          </div>
+          <div class="stat-box">
+            <div class="stat-val">${(filterStatus.cosmeticRules || 0).toLocaleString()}</div>
+            <div class="stat-lbl">Cosmetic</div>
+          </div>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Global Ad Blocker</div>
+            <div class="setting-desc">Block ads, popups, popunders, and external redirects</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="swAdGlobal" ${s.adBlockGlobal ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Auto-Update Filter Lists</div>
+            <div class="setting-desc">Refresh enabled lists every 24 hours in background</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="swAutoUpdate" ${s.autoUpdateLists ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div style="margin-top:12px;" class="btn-row">
+          <button class="btn btn-primary" id="btnUpdateLists" type="button">
+            ${filterStatus.isUpdating ? "Updating Lists..." : "Update Filter Lists"}
+          </button>
+          <button class="btn" id="btnViewReports" type="button">Ad Reports (${state.adReports.length})</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 class="card-title">Filter Subscriptions</h3>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">OpenReel Built-in Shield</div>
+            <div class="setting-desc">Curated streaming ad, popunder & push-ad blocklist · Always active</div>
+          </div>
+          <span class="count-pill" style="color:var(--teal);">Active</span>
+        </div>
+        ${lists.map((l) => `
+          <div class="setting-row">
+            <div>
+              <div class="setting-label">${esc(l.name)}</div>
+              <div class="setting-desc">${esc(l.status)} · ${(l.ruleCount || 0).toLocaleString()} rules · Updated ${esc(formatRelativeTime(l.lastUpdated))}</div>
+            </div>
+            <label class="switch">
+              <input type="checkbox" data-list-toggle="${esc(l.id)}" ${l.enabled ? "checked" : ""} />
+              <span class="slider"></span>
+            </label>
+          </div>
+        `).join("")}
+      </div>
+
+      ${disabledDomains.length > 0 ? `
+        <div class="card">
+          <h3 class="card-title">Shield Paused On</h3>
+          ${disabledDomains.map((d) => `
+            <div class="setting-row">
+              <div class="setting-label">${esc(d)}</div>
+              <button class="btn" style="min-height:34px;padding:0 12px;font-size:12px;" data-reenable-dom="${esc(d)}" type="button">Re-enable</button>
+            </div>
+          `).join("")}
+        </div>
+      ` : ""}
+
+      <div class="card">
+        <h3 class="card-title">Browser Preferences</h3>
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">Desktop Mode by Default</div>
+            <div class="setting-desc">Request desktop versions of sites unless toggled in toolbar</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="swDesktopDefault" ${s.desktopModeDefault ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 class="card-title">Backup & Privacy</h3>
+        <p class="setting-desc" style="margin:0 0 12px;">All sites, bookmarks, categories, covers, and history are stored 100% locally on your device.</p>
+        <div class="btn-row">
+          <button class="btn" id="btnExportBackup" type="button">Export JSON</button>
+          <button class="btn" id="btnImportBackup" type="button">Import JSON</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 class="card-title">About OpenReel</h3>
+        <div class="setting-row">
+          <div class="setting-label">Version</div>
+          <div class="setting-desc">1.1.0 (Build 3)</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-label">Package</div>
+          <div class="setting-desc">com.mahanoriginal.openreel</div>
+        </div>
+      </div>
+    `;
+
+    document.getElementById("swAdGlobal").addEventListener("change", (e) => {
+      state.settings.adBlockGlobal = e.target.checked;
+      if (Native) Native.updateSettings(JSON.stringify({ adBlockGlobal: e.target.checked }));
+      updateHeader();
+    });
+
+    document.getElementById("swAutoUpdate").addEventListener("change", (e) => {
+      state.settings.autoUpdateLists = e.target.checked;
+      if (Native) Native.updateSettings(JSON.stringify({ autoUpdateLists: e.target.checked }));
+    });
+
+    document.getElementById("swDesktopDefault").addEventListener("change", (e) => {
+      state.settings.desktopModeDefault = e.target.checked;
+      if (Native) Native.updateSettings(JSON.stringify({ desktopModeDefault: e.target.checked }));
+    });
+
+    document.getElementById("btnUpdateLists").addEventListener("click", () => {
+      if (Native) Native.updateFilterLists();
+      showToast("Downloading filter lists...");
+    });
+
+    document.getElementById("btnViewReports").addEventListener("click", () => openAdReportsSheet());
+
+    screenHost.querySelectorAll("[data-list-toggle]").forEach((el) => {
+      el.addEventListener("change", () => {
+        if (Native) Native.setFilterListEnabled(el.dataset.listToggle, el.checked);
+        showToast("Rebuilding filter index...");
+      });
+    });
+
+    screenHost.querySelectorAll("[data-reenable-dom]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dom = btn.dataset.reenableDom;
+        if (Native) Native.toggleDomainAdBlock(dom);
+        state.settings.adBlockDisabledDomains = state.settings.adBlockDisabledDomains.filter((d) => d !== dom);
+        showToast(`Ad Shield enabled for ${dom}`);
+        renderSettings();
+      });
+    });
+
+    document.getElementById("btnExportBackup").addEventListener("click", () => {
+      if (Native) Native.exportBackup();
+    });
+    document.getElementById("btnImportBackup").addEventListener("click", () => {
+      if (Native) Native.importBackup();
+    });
+  }
+
+  function bindCommonCardEvents() {
+    screenHost.querySelectorAll("[data-open-url]").forEach((el) => {
+      el.addEventListener("click", () => {
+        openInBrowser(el.dataset.openUrl, el.dataset.openBm || "");
+      });
+    });
+    screenHost.querySelectorAll("[data-edit-bm]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const bm = state.bookmarks.find((b) => b.id === btn.dataset.editBm);
+        if (bm) openEditBookmarkSheet(bm);
+      });
+    });
+    screenHost.querySelectorAll("[data-goto]").forEach((btn) => {
+      btn.addEventListener("click", () => switchTab(btn.dataset.goto));
+    });
+  }
+
+  // Sheets
+  function openAddSiteSheet() {
+    openSheet(`
+      <h3 class="sheet-title">Add Website</h3>
+      <div class="field">
+        <label for="inpSiteUrl">Website URL</label>
+        <input id="inpSiteUrl" type="url" placeholder="example.com" autocomplete="off" />
+      </div>
+      <div class="field">
+        <label for="inpSiteName">Display Name (optional)</label>
+        <input id="inpSiteName" type="text" placeholder="Auto-filled from domain" />
+      </div>
+      <div class="btn-row">
+        <button class="btn" id="btnCancelSite" type="button">Cancel</button>
+        <button class="btn btn-primary" id="btnSaveSite" type="button">Add Website</button>
+      </div>
+    `);
+    document.getElementById("btnCancelSite").addEventListener("click", closeSheet);
+    document.getElementById("btnSaveSite").addEventListener("click", () => {
+      const url = document.getElementById("inpSiteUrl").value.trim();
+      const name = document.getElementById("inpSiteName").value.trim();
+      if (!url) { showToast("Enter a website URL"); return; }
+      if (Native) {
+        Native.addSite(url, name);
+        state = JSON.parse(Native.getState());
+      }
+      closeSheet();
+      showToast("Website added");
+      updateHeader();
+      render();
+    });
+  }
+
+  function openEditSiteSheet(site) {
+    const adDisabled = (state.settings.adBlockDisabledDomains || []).some((d) => site.domain.endsWith(d));
+    openSheet(`
+      <h3 class="sheet-title">Edit Website</h3>
+      <div class="field">
+        <label for="inpEditSiteName">Name</label>
+        <input id="inpEditSiteName" type="text" value="${esc(site.name)}" />
+      </div>
+      <div class="field">
+        <label for="inpEditSiteUrl">URL</label>
+        <input id="inpEditSiteUrl" type="url" value="${esc(site.url)}" />
+      </div>
+      <div class="setting-row" style="margin-bottom:14px;">
+        <div>
+          <div class="setting-label">Ad Shield for ${esc(site.domain)}</div>
+          <div class="setting-desc">Toggle protection for this site</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="swSiteShield" ${adDisabled ? "" : "checked"} />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="btn-row" style="margin-bottom:10px;">
+        <button class="btn btn-danger" id="btnDelSite" type="button">Delete</button>
+        <button class="btn btn-primary" id="btnSaveEditSite" type="button">Save Changes</button>
+      </div>
+    `);
+
+    document.getElementById("swSiteShield").addEventListener("change", () => {
+      if (Native) {
+        Native.toggleDomainAdBlock(site.domain);
+        state = JSON.parse(Native.getState());
+      }
+    });
+
+    document.getElementById("btnDelSite").addEventListener("click", () => {
+      if (Native) {
+        Native.deleteSite(site.id);
+        state = JSON.parse(Native.getState());
+      }
+      closeSheet();
+      showToast("Website removed");
+      updateHeader();
+      render();
+    });
+
+    document.getElementById("btnSaveEditSite").addEventListener("click", () => {
+      const name = document.getElementById("inpEditSiteName").value.trim();
+      const url = document.getElementById("inpEditSiteUrl").value.trim();
+      if (Native) {
+        Native.updateSite(site.id, name, url);
+        state = JSON.parse(Native.getState());
+      }
+      closeSheet();
+      showToast("Website updated");
+      render();
+    });
+  }
+
+  function openEditBookmarkSheet(bm) {
+    // Collect unique seen covers from Library & History
+    const seenCovers = Array.from(new Set([
+      ...state.bookmarks.map((b) => b.coverUrl),
+      ...state.history.map((h) => h.coverUrl)
+    ].filter((u) => u && u.trim()))).slice(0, 20);
+
+    openSheet(`
+      <h3 class="sheet-title">Edit Bookmark</h3>
+      <div class="field">
+        <label for="inpBmTitle">Title (custom title stays locked during auto-track)</label>
+        <input id="inpBmTitle" type="text" value="${esc(bm.title)}" />
+      </div>
+      <div class="field">
+        <label for="selBmCat">Category</label>
+        <select id="selBmCat">
+          <option value="">Uncategorized</option>
+          ${state.categories.map((c) => `<option value="${esc(c.id)}" ${bm.categoryId === c.id ? "selected" : ""}>${esc(c.name)}</option>`).join("")}
+        </select>
+      </div>
+      <div class="setting-row" style="margin-bottom:12px;">
+        <div>
+          <div class="setting-label">Auto-Track Latest Episode</div>
+          <div class="setting-desc">Automatically update URL & title when navigating</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="swBmTrack" ${bm.autoTrack ? "checked" : ""} />
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="field">
+        <label for="inpBmCover">Cover Image URL ${bm.coverPinned ? "(Pinned)" : "(Auto)"}</label>
+        <input id="inpBmCover" type="url" value="${esc(bm.coverUrl && !bm.coverUrl.startsWith("data:") ? bm.coverUrl : "")}" placeholder="Paste image URL or pick below" />
+      </div>
+      <div class="btn-row" style="margin-bottom:12px;">
+        <button class="btn" id="btnPickGallery" type="button" style="font-size:13px;">Device Gallery</button>
+        <button class="btn" id="btnResetCover" type="button" style="font-size:13px;">Reset to Auto</button>
+      </div>
+      ${seenCovers.length > 0 ? `
+        <div class="field">
+          <label>Pick from Seen Covers</label>
+          <div class="cover-picker-grid">
+            ${seenCovers.map((u) => `
+              <div class="cover-thumb-opt ${bm.coverUrl === u ? "selected" : ""}" data-pick-cover="${esc(u)}">
+                <img src="${esc(u)}" alt="" loading="lazy" />
+              </div>
+            `).join("")}
+          </div>
+        </div>
+      ` : ""}
+      <div class="btn-row" style="margin-top:14px;">
+        <button class="btn btn-danger" id="btnDelBm" type="button">Delete</button>
+        <button class="btn btn-primary" id="btnSaveBm" type="button">Save</button>
+      </div>
+    `);
+
+    let selectedCover = null;
+    let resetCover = false;
+
+    sheetContent.querySelectorAll("[data-pick-cover]").forEach((el) => {
+      el.addEventListener("click", () => {
+        selectedCover = el.dataset.pickCover;
+        resetCover = false;
+        sheetContent.querySelectorAll("[data-pick-cover]").forEach((x) => x.classList.remove("selected"));
+        el.classList.add("selected");
+        if (!selectedCover.startsWith("data:")) {
+          document.getElementById("inpBmCover").value = selectedCover;
+        }
+      });
+    });
+
+    document.getElementById("btnPickGallery").addEventListener("click", () => {
+      closeSheet();
+      if (Native) Native.pickCoverFromGallery(bm.id);
+    });
+
+    document.getElementById("btnResetCover").addEventListener("click", () => {
+      resetCover = true;
+      selectedCover = null;
+      document.getElementById("inpBmCover").value = "";
+      showToast("Cover unpinned — will auto-update on next visit");
+    });
+
+    document.getElementById("btnDelBm").addEventListener("click", () => {
+      if (Native) {
+        Native.deleteBookmark(bm.id);
+        state = JSON.parse(Native.getState());
+      }
+      closeSheet();
+      showToast("Bookmark deleted");
+      updateHeader();
+      render();
+    });
+
+    document.getElementById("btnSaveBm").addEventListener("click", () => {
+      const title = document.getElementById("inpBmTitle").value.trim();
+      const categoryId = document.getElementById("selBmCat").value;
+      const autoTrack = document.getElementById("swBmTrack").checked;
+      const typedCover = document.getElementById("inpBmCover").value.trim();
+
+      const patch = { categoryId, autoTrack };
+      if (title && title !== bm.title) patch.title = title;
+      if (resetCover) {
+        patch.resetCover = true;
+      } else if (selectedCover) {
+        patch.coverUrl = selectedCover;
+        patch.coverPinned = true;
+      } else if (typedCover && typedCover !== bm.coverUrl) {
+        patch.coverUrl = typedCover;
+        patch.coverPinned = true;
+      }
+
+      if (Native) {
+        Native.editBookmark(bm.id, JSON.stringify(patch));
+        state = JSON.parse(Native.getState());
+      }
+      closeSheet();
+      showToast("Bookmark saved");
+      render();
+    });
+  }
+
+  function openCategoriesSheet() {
+    openSheet(`
+      <h3 class="sheet-title">Manage Categories</h3>
+      <div class="btn-row" style="margin-bottom:14px;">
+        <input id="inpNewCat" type="text" placeholder="New category name" style="flex:1;min-height:44px;padding:0 12px;border-radius:12px;border:1px solid var(--border-strong);background:var(--bg-canvas);color:var(--text-primary);" />
+        <button class="btn btn-primary" id="btnAddCat" type="button" style="flex:0 0 auto;">Add</button>
+      </div>
+      <div id="catListHost">
+        ${state.categories.length === 0 ? `<p class="setting-desc">No categories yet. Create categories like Anime, Series, or Movies.</p>` : state.categories.map((c) => `
+          <div class="setting-row">
+            <div class="setting-label">${esc(c.name)}</div>
+            <div style="display:flex;gap:8px;">
+              <button class="btn" style="min-height:34px;padding:0 10px;font-size:12px;" data-ren-cat="${esc(c.id)}" data-ren-name="${esc(c.name)}" type="button">Rename</button>
+              <button class="btn btn-danger" style="min-height:34px;padding:0 10px;font-size:12px;" data-del-cat="${esc(c.id)}" type="button">Delete</button>
+            </div>
+          </div>
+        `).join("")}
+      </div>
+      <button class="btn btn-block" id="btnCloseCats" type="button" style="margin-top:14px;">Done</button>
+    `);
+
+    document.getElementById("btnCloseCats").addEventListener("click", closeSheet);
+    document.getElementById("btnAddCat").addEventListener("click", () => {
+      const name = document.getElementById("inpNewCat").value.trim();
+      if (!name) return;
+      if (Native) {
+        Native.addCategory(name);
+        state = JSON.parse(Native.getState());
+      }
+      openCategoriesSheet();
+      render();
+    });
+
+    sheetContent.querySelectorAll("[data-ren-cat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const next = window.prompt("Rename category:", btn.dataset.renName);
+        if (next && next.trim()) {
+          if (Native) {
+            Native.renameCategory(btn.dataset.renCat, next.trim());
+            state = JSON.parse(Native.getState());
+          }
+          openCategoriesSheet();
+          render();
+        }
+      });
+    });
+
+    sheetContent.querySelectorAll("[data-del-cat]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (Native) {
+          Native.deleteCategory(btn.dataset.delCat);
+          state = JSON.parse(Native.getState());
+        }
+        if (libraryCategory === btn.dataset.delCat) libraryCategory = "all";
+        openCategoriesSheet();
+        render();
+      });
+    });
+  }
+
+  function openAdReportsSheet() {
+    const reports = state.adReports || [];
+    const dumpText = JSON.stringify(reports, null, 2);
+    openSheet(`
+      <h3 class="sheet-title">Local Ad Reports</h3>
+      ${reports.length === 0 ? `<p class="setting-desc">No ad reports logged yet. Use the browser overflow menu → "Report Ad on This Page" when an ad slips through.</p>` : reports.map((r) => `
+        <div class="report-box">
+          <div style="color:var(--text-primary);font-weight:700;margin-bottom:4px;">${esc(r.domain)} · ${esc(formatRelativeTime(r.timestamp))}</div>
+          <div>URL: ${esc(r.url)}</div>
+          <div>Blocked hosts (${(r.blockedHosts || []).length}): ${esc((r.blockedHosts || []).slice(0, 8).join(", ") || "None")}</div>
+          <div>Suspicious elements (${(r.suspiciousElements || []).length}): ${esc((r.suspiciousElements || []).slice(0, 4).join(" | ") || "None")}</div>
+        </div>
+      `).join("")}
+      <div class="btn-row" style="margin-top:12px;">
+        ${reports.length > 0 ? `<button class="btn" id="btnCopyReports" type="button">Copy Log</button>` : ""}
+        ${reports.length > 0 ? `<button class="btn btn-danger" id="btnClearReports" type="button">Clear</button>` : ""}
+        <button class="btn btn-primary" id="btnCloseReports" type="button">Close</button>
+      </div>
+    `);
+    document.getElementById("btnCloseReports").addEventListener("click", closeSheet);
+    const copyBtn = document.getElementById("btnCopyReports");
+    if (copyBtn) copyBtn.addEventListener("click", () => { if (Native) Native.copyText(dumpText); });
+    const clearBtn = document.getElementById("btnClearReports");
+    if (clearBtn) clearBtn.addEventListener("click", () => {
+      if (Native) Native.clearAdReports();
+      state.adReports = [];
+      closeSheet();
+      showToast("Ad reports cleared");
+      render();
+    });
+  }
+
+  function openOnboardingSheet() {
+    openSheet(`
+      <h3 class="sheet-title">Welcome to OpenReel</h3>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">1. Bring Your Own Websites</div>
+          <div class="setting-desc">Add the video sites you use. Zero preloaded sites, zero scraping, 100% local storage.</div>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">2. Aggressive Ad & Popup Shield</div>
+          <div class="setting-desc">Blocks popunders, click-catcher overlays, ad subdomains, push prompts, and external app redirects.</div>
+        </div>
+      </div>
+      <div class="setting-row">
+        <div>
+          <div class="setting-label">3. Auto-Tracking Library</div>
+          <div class="setting-desc">Bookmark a show once — OpenReel automatically updates it to the latest episode you reach.</div>
+        </div>
+      </div>
+      <button class="btn btn-primary btn-block" id="btnFinishOnboarding" type="button" style="margin-top:16px;">Get Started</button>
+    `);
+    document.getElementById("btnFinishOnboarding").addEventListener("click", () => {
+      state.settings.onboardingDone = true;
+      if (Native) Native.updateSettings(JSON.stringify({ onboardingDone: true }));
+      closeSheet();
+    });
+  }
+
+  function render() {
+    switch (activeTab) {
+      case "home": renderHome(); break;
+      case "library": renderLibrary(); break;
+      case "sites": renderSites(); break;
+      case "history": renderHistory(); break;
+      case "settings": renderSettings(); break;
+    }
+  }
+
+  loadState();
+})();

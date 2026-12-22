@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_canvas">#090A0F</color>
+    <color name="bg_surface">#11131C</color>
+    <color name="bg_elevated">#191C2A</color>
+    <color name="bg_stroke">#262B40</color>
+    <color name="accent_amber">#F5A623</color>
+    <color name="accent_teal">#2DD4BF</color>
+    <color name="text_primary">#F4F5F8</color>
+    <color name="text_secondary">#9BA3B8</color>
+    <color name="danger">#F87171</color>
+</resources>

@@ -1,7 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.OpenReel" parent="android:Theme.Material.NoActionBar">
-        <item name="android:statusBarColor">#0D0A12</item>
-        <item name="android:navigationBarColor">#0D0A12</item>
-        <item name="android:windowBackground">#0D0A12</item>
+    <style name="Theme.OpenReel" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/bg_canvas</item>
+        <item name="android:colorBackground">@color/bg_canvas</item>
+        <item name="android:statusBarColor">@color/bg_canvas</item>
+        <item name="android:navigationBarColor">@color/bg_canvas</item>
+        <item name="android:textColorPrimary">@color/text_primary</item>
+        <item name="android:textColorSecondary">@color/text_secondary</item>
     </style>
 </resources>

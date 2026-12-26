@@ -61,8 +61,8 @@ html, body {
   justify-content: space-between;
   padding: calc(10px + var(--safe-top)) 16px 10px;
   background: rgba(9, 10, 15, 0.78);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -776,8 +776,8 @@ html, body {
   z-index: 40;
   display: flex;
   background: rgba(13, 15, 23, 0.92);
-  backdrop-filter: blur(20px);
-  -webkit-backdrop-filter: blur(20px);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
   border-top: 1px solid var(--border-subtle);
   padding: 6px 6px calc(6px + var(--safe-bottom));
 }
@@ -989,4 +989,99 @@ html, body {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+
+
+/* OpenReel v1.2.0 AI Tracker & Backup UI */
+.key-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.key-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.btn-sm {
+  min-height: 34px;
+  padding: 0 12px;
+  font-size: 12px;
+  border-radius: 10px;
+}
+
+.segmented-3 {
+  display: flex;
+  width: 100%;
+  margin-top: 8px;
+}
+
+.segmented-3 button {
+  flex: 1;
+  height: 34px;
+}
+
+.is-disabled {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.quota-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  overflow: hidden;
+  margin-top: 8px;
+}
+
+.quota-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--teal);
+  transition: width 0.25s ease;
+}
+
+.quota-fill.warn {
+  background: var(--accent);
+}
+
+.quota-fill.full {
+  background: var(--danger);
+}
+
+.track-dot.warn {
+  background: var(--accent);
+}
+
+.ai-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--teal);
+  font-weight: 600;
+}
+
+.poster-card.is-extracting::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  background-size: 200% 100%;
+  animation: orShimmer 1.4s linear infinite;
+}
+
+@keyframes orShimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+
+.hint-card {
+  border-left: 3px solid var(--accent);
 }

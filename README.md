@@ -3,7 +3,7 @@
 **OpenReel** is a private, local-only Android personal website library and ad-blocking video browser. You add the websites you already use for watching videos; OpenReel loads them natively while aggressively blocking ads, popups, popunders, click-catcher overlays, and external-app redirects, and automatically tracks your bookmarked shows to the latest episode you reached.
 
 - **Package ID:** `com.mahanoriginal.openreel`
-- **Version:** `1.1.0` (`versionCode = 3`)
+- **Version:** `1.2.0` (`versionCode = 4`)
 - **Stack:** Kotlin, Single Activity (`android.app.Activity`), WebView-based UI (`assets/www`), minimal dependencies (`androidx.core:core-ktx:1.13.1`)
 - **Build Environment:** AGP `8.5.2`, Kotlin `1.9.24`, Gradle `8.9`, JDK `17`, `minSdk 24`, `targetSdk 34`, `compileSdk 34`
 
@@ -34,6 +34,13 @@
    - **JSON Backup:** Export and import all sites, bookmarks, categories, covers, history, and settings via Android's Storage Access Framework.
 
 ---
+
+
+## What's New in v1.2.0
+
+- **Three-Layer Auto-Tracker:** Result cache → Learned per-domain rules → Stronger local heuristics (JSON-LD, MediaSession, active episode markers, Persian/Arabic digit normalization, poster scoring) → Optional **Gemini AI** (`gemini-3.5-flash-lite`) fallback that learns reusable per-site rules validated directly on the page before saving.
+- **Encrypted Local Key Storage:** Gemini API key is encrypted via Android Keystore AES-256-GCM in `openreel_secrets` and excluded from Android Auto Backup and JSON backups.
+- **Staged Backup Import & Verification:** Imports v1.1.0 (`schemaVersion 2`) and v1.2.0 (`schemaVersion 3`) backups with preview confirmation, pre-import auto-snapshot restore point, and post-export verification.
 
 ## Architecture
 
@@ -102,3 +109,4 @@ GitHub Actions (`.github/workflows/build.yml`) builds with JDK 17 and Gradle 8.9
 - [ ] **History & Continue Watching:** Verify visited pages appear grouped by day in **History** and on the **Home** Continue Watching shelf; delete single entry and test Clear All.
 - [ ] **Filter List Updates & Ad Reporting:** In **Settings**, tap **Update Filter Lists** and verify rule counts and timestamps update; use **Report Ad on This Page** in the browser overflow menu and view/copy the report in Settings.
 - [ ] **JSON Backup & Restore:** Export backup JSON via file picker, delete an item, import the JSON back, and confirm all sites, bookmarks, categories, and settings restore cleanly.
+

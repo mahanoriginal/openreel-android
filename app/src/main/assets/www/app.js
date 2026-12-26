@@ -1,4 +1,3 @@
-
 (function () {
   "use strict";
 
@@ -10,12 +9,22 @@
     categories: [],
     history: [],
     adReports: [],
+    learnedRules: [],
     settings: {
       adBlockGlobal: true,
       adBlockDisabledDomains: [],
       autoUpdateLists: true,
       desktopModeDefault: false,
-      onboardingDone: false
+      onboardingDone: false,
+      aiEnabled: false,
+      aiMode: "fallback",
+      aiHintSeen: false,
+      aiUnsureHintSeen: false,
+      aiNoticeDate: "",
+      lastExportAt: 0,
+      lastExportCount: 0,
+      backupBannerDismissedAt: 0,
+      lastSeenVersionCode: 0
     }
   };
 
@@ -28,12 +37,38 @@
     lists: []
   };
 
+  let aiStatus = {
+    hasKey: false,
+    keyLast4: "",
+    keyState: "none",
+    quotaUsedToday: 0,
+    quotaLimit: 500,
+    learnedRules: [],
+    lastExtraction: null
+  };
+
   let activeTab = "home";
   let librarySearch = "";
   let libraryCategory = "all";
   let libraryGroupBy = "none"; // none | category | site
   let historySearch = "";
   let toastTimer = null;
+  let aiKeyTesting = false;
+  let aiKeyDirty = false;
+  let aiKeyStatusMsg = "";
+  let aiKeyStatusTone = ""; // "" | "teal" | "amber" | "danger"
+  let showAllRules = false;
+  let showDebugBox = false;
+  let backupBannerShownThisSession = false;
+  let activeEditBookmark = null;
+  let pendingFixBookmarkId = "";
+  let aiFilled = null;
+  let aiKeyDraft = "";
+  let stagedImportOpen = false;
+  let aiKeyTestTimer = null;
+  let aiFixTimer = null;
+  let libSearchTimer = null;
+  let histSearchTimer = null;
 
   const screenHost = document.getElementById("screenHost");
   const sheetBackdrop = document.getElementById("sheetBackdrop");
@@ -42,6 +77,14 @@
   const headerShieldBtn = document.getElementById("btnHeaderShield");
   const headerShieldText = document.getElementById("headerShieldText");
   const headerSubtitle = document.getElementById("headerSubtitle");
+
+  function sparkleSvg(size) {
+    return `<svg viewBox="0 0 16 16" width="${size}" height="${size}" fill="currentColor" aria-hidden="true"><path d="M8 1l1.7 4.6L14.3 7.3 9.7 9 8 13.6 6.3 9 1.7 7.3 6.3 5.6 8 1z"/></svg>`;
+  }
+
+  function safeColor(c) {
+    return /^#[0-9a-fA-F]{3,8}$/.test(String(c || "")) ? String(c) : "#F5A623";
+  }
 
   function esc(str) {
     return String(str || "")
@@ -93,14 +136,17 @@
     return `linear-gradient(155deg, ${pair[0]}, ${pair[1]})`;
   }
 
+  function refreshAiStatus() {
+    if (Native && Native.getAiStatus) {
+      try { aiStatus = JSON.parse(Native.getAiStatus()); } catch (e) {}
+    }
+  }
+
   function loadState() {
     if (Native) {
-      try {
-        state = JSON.parse(Native.getState());
-      } catch (e) {}
-      try {
-        filterStatus = JSON.parse(Native.getFilterStatus());
-      } catch (e) {}
+      try { state = JSON.parse(Native.getState()); } catch (e) {}
+      try { filterStatus = JSON.parse(Native.getFilterStatus()); } catch (e) {}
+      refreshAiStatus();
     }
     updateHeader();
     render();
@@ -124,6 +170,160 @@
     updateHeader();
     if (activeTab === "settings") render();
   };
+
+  window.onNativeAiStatusUpdated = function () {
+    refreshAiStatus();
+    if (activeTab === "settings") renderSettings();
+  };
+
+  window.onNativeAiKeyTestResult = function (rawJson) {
+    aiKeyTesting = false;
+    if (aiKeyTestTimer) { clearTimeout(aiKeyTestTimer); aiKeyTestTimer = null; }
+    let res = {};
+    try { res = JSON.parse(rawJson); } catch (e) {}
+    refreshAiStatus();
+    if (Native) {
+      try { state = JSON.parse(Native.getState()); } catch (e) {}
+    }
+    if (res.valid) {
+      aiKeyDirty = false;
+      aiKeyDraft = "";
+      aiKeyStatusTone = res.quotaExhausted ? "amber" : "teal";
+      aiKeyStatusMsg = res.message || "Gemini connected — AI Tracker on";
+      showToast(res.quotaExhausted ? "Key saved (daily quota currently used)" : "Gemini connected — AI Tracker on");
+    } else {
+      aiKeyStatusTone = "danger";
+      aiKeyStatusMsg = res.message || "Key rejected — check Settings → AI Tracker";
+    }
+    if (activeTab === "settings") renderSettings();
+  };
+
+  window.onNativeFixBookmarkResult = function (rawJson) {
+    let res = {};
+    try { res = JSON.parse(rawJson); } catch (e) {}
+    if (aiFixTimer) { clearTimeout(aiFixTimer); aiFixTimer = null; }
+    const expectedId = pendingFixBookmarkId;
+    pendingFixBookmarkId = "";
+    if ((res.bookmarkId && expectedId && res.bookmarkId !== expectedId) ||
+        (activeEditBookmark && res.bookmarkId && res.bookmarkId !== activeEditBookmark.id)) {
+      return;
+    }
+    const btn = document.getElementById("btnFixBmAi");
+    const desc = document.getElementById("txtFixBmDesc");
+    if (btn) {
+      btn.disabled = false;
+      btn.innerHTML = `${sparkleSvg(14)} Fix Title &amp; Cover with AI`;
+    }
+    if (!res.ok) {
+      if (desc) {
+        desc.style.color = "var(--danger)";
+        desc.textContent = res.message || "Gemini didn't answer — try again";
+      }
+      return;
+    }
+    const bm = activeEditBookmark;
+    if (bm) {
+      aiFilled = {
+        bookmarkId: bm.id,
+        title: res.title || "",
+        coverUrl: res.coverUrl || "",
+        showTitle: res.showTitle || "",
+        season: res.season || 0,
+        episode: res.episode || 0,
+        episodeLabel: res.episodeLabel || "",
+        confidence: res.confidence || 0
+      };
+      const inpTitle = document.getElementById("inpBmTitle");
+      if (inpTitle && !bm.customTitle && res.title) {
+        inpTitle.value = res.title;
+      }
+      const inpCover = document.getElementById("inpBmCover");
+      if (inpCover && !bm.coverPinned && res.coverUrl) {
+        inpCover.value = res.coverUrl;
+      }
+    }
+    if (desc) {
+      desc.style.color = res.confidence < 0.6 ? "var(--accent)" : "var(--teal)";
+      desc.textContent = res.message || "Fixed with AI — review and Save";
+    }
+    showToast("Fixed with AI — review and Save");
+  };
+
+  window.onNativeImportPreview = function (rawJson) {
+    let preview = {};
+    try { preview = JSON.parse(rawJson); } catch (e) {}
+    if (!preview.ok) {
+      showToast(preview.error || "Invalid backup file");
+      return;
+    }
+    stagedImportOpen = true;
+    openSheet(`
+      <h3 class="sheet-title">Import Backup</h3>
+      <p class="setting-desc" style="margin:0 0 12px;">This will replace your current library. A restore snapshot of your current library is saved automatically before importing.</p>
+      <div class="report-box">
+        <div>Backup schema: v${esc(preview.schemaVersion)}</div>
+        <div>Websites: <strong>${esc(preview.sitesCount)}</strong> · Bookmarks: <strong>${esc(preview.bookmarksCount)}</strong></div>
+        <div>Categories: <strong>${esc(preview.categoriesCount)}</strong> · History: <strong>${esc(preview.historyCount)}</strong></div>
+        <div>Learned site rules: <strong>${esc(preview.rulesCount)}</strong>${preview.skippedCount > 0 ? ` · Skipped invalid: ${esc(preview.skippedCount)}` : ""}</div>
+      </div>
+      <div class="btn-row" style="margin-top:14px;">
+        <button class="btn" id="btnCancelImport" type="button">Cancel</button>
+        <button class="btn btn-primary" id="btnConfirmImport" type="button">Import &amp; Replace</button>
+      </div>
+    `);
+    document.getElementById("btnCancelImport").addEventListener("click", () => {
+      stagedImportOpen = false;
+      if (Native && Native.cancelStagedImport) Native.cancelStagedImport();
+      closeSheet();
+    });
+    document.getElementById("btnConfirmImport").addEventListener("click", () => {
+      let committed = {};
+      if (Native && Native.confirmStagedImport) {
+        try { committed = JSON.parse(Native.confirmStagedImport()); } catch (e) {}
+        try { state = JSON.parse(Native.getState()); } catch (e) {}
+        refreshAiStatus();
+      }
+      stagedImportOpen = false;
+      closeSheet();
+      updateHeader();
+      render();
+      if (!committed || committed.ok === false) {
+        showToast("Import failed — your current library was kept");
+        return;
+      }
+      openPostImportSheet(committed);
+    });
+  };
+
+  function openPostImportSheet(committed) {
+    const needsKey = !aiStatus.hasKey;
+    openSheet(`
+      <h3 class="sheet-title">Backup Restored</h3>
+      <p class="setting-desc" style="margin:0 0 12px;">
+        Restored ${esc(committed.sitesCount || 0)} websites, ${esc(committed.bookmarksCount || 0)} bookmarks, ${esc(committed.categoriesCount || 0)} categories, and ${esc(committed.rulesCount || 0)} learned rules.
+        ${committed.skippedCount > 0 ? `(${esc(committed.skippedCount)} invalid entries skipped.)` : ""}
+      </p>
+      <div class="report-box">
+        <div style="color:var(--text-primary);font-weight:700;margin-bottom:4px;">What's new in v1.2.0</div>
+        <div>• Stronger built-in auto-tracking for SPA, Persian &amp; anime sites</div>
+        <div>• Optional Gemini AI fallback that learns per-site rules</div>
+        <div>• Staged backup verification &amp; pre-import restore point</div>
+      </div>
+      ${needsKey ? `<p class="setting-desc" style="margin:8px 0 12px;">Your Gemini API key is never included in backups. Add it in Settings → AI Tracker if you want AI fallback.</p>` : ""}
+      <div class="btn-row" style="margin-top:12px;">
+        ${needsKey ? `<button class="btn" id="btnPostImportLater" type="button">Later</button><button class="btn btn-primary" id="btnPostImportKey" type="button">Add API Key</button>` : `<button class="btn btn-primary btn-block" id="btnPostImportDone" type="button">Done</button>`}
+      </div>
+    `);
+    const doneBtn = document.getElementById("btnPostImportDone");
+    if (doneBtn) doneBtn.addEventListener("click", closeSheet);
+    const laterBtn = document.getElementById("btnPostImportLater");
+    if (laterBtn) laterBtn.addEventListener("click", closeSheet);
+    const keyBtn = document.getElementById("btnPostImportKey");
+    if (keyBtn) keyBtn.addEventListener("click", () => {
+      closeSheet();
+      switchTab("settings");
+    });
+  }
 
   window.__openReelHandleBack = function () {
     if (!sheetBackdrop.hidden) {
@@ -159,10 +359,19 @@
   function closeSheet() {
     sheetBackdrop.hidden = true;
     sheetContent.innerHTML = "";
+    activeEditBookmark = null;
+    pendingFixBookmarkId = "";
+    aiFilled = null;
   }
 
   sheetBackdrop.addEventListener("click", (e) => {
-    if (e.target === sheetBackdrop) closeSheet();
+    if (e.target === sheetBackdrop) {
+      if (stagedImportOpen) {
+        stagedImportOpen = false;
+        if (Native && Native.cancelStagedImport) Native.cancelStagedImport();
+      }
+      closeSheet();
+    }
   });
 
   function switchTab(tab) {
@@ -204,7 +413,7 @@
     const siteLabel = item.siteName || item.domain || "";
     const monogram = (title.trim()[0] || "O").toUpperCase();
     const coverHtml = item.coverUrl
-      ? `<img class="poster-img" src="${esc(item.coverUrl)}" alt="" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
+      ? `<img class="poster-img" src="${esc(item.coverUrl)}" alt="" loading="lazy" decoding="async" onerror="this.style.display='none';this.nextElementSibling.style.display='flex';" />
          <div class="poster-fallback" style="display:none;background:${gradientForText(title)}"><div class="poster-monogram">${esc(monogram)}</div></div>`
       : `<div class="poster-fallback" style="background:${gradientForText(title)}"><div class="poster-monogram">${esc(monogram)}</div></div>`;
 
@@ -214,9 +423,18 @@
          </button>`
       : "";
 
-    const trackHtml = isBookmark && item.autoTrack
-      ? `<span class="track-dot" title="Auto-tracking enabled"></span><span>Tracking</span>`
-      : `<span>${esc(formatRelativeTime(item.updatedAt || item.visitedAt))}</span>`;
+    let trackHtml = `<span>${esc(formatRelativeTime(item.updatedAt || item.visitedAt))}</span>`;
+    if (isBookmark && item.autoTrack) {
+      const conf = Number(item.lastConfidence || 0);
+      const method = item.lastExtractMethod || "";
+      if (conf > 0 && conf < 0.6) {
+        trackHtml = `<span class="track-dot warn" title="Low confidence extraction"></span><span>Tracking · unsure</span>`;
+      } else if (method === "ai" || method === "rule") {
+        trackHtml = `<span class="track-dot" title="Auto-tracking enabled"></span><span>Tracking ·</span><span class="ai-mark">${sparkleSvg(10)} AI</span>`;
+      } else {
+        trackHtml = `<span class="track-dot" title="Auto-tracking enabled"></span><span>Tracking</span>`;
+      }
+    }
 
     return `
       <div class="poster-card" data-open-url="${esc(item.url)}" data-open-bm="${isBookmark ? esc(item.id) : ""}">
@@ -235,8 +453,18 @@
     `;
   }
 
+  function isBackupStale() {
+    const total = state.sites.length + state.bookmarks.length;
+    if (total === 0) return false;
+    const s = state.settings;
+    if (!s.lastExportAt) return true;
+    const thirtyDays = 30 * 24 * 60 * 60 * 1000;
+    if (Date.now() - s.lastExportAt > thirtyDays) return true;
+    if (s.lastExportCount !== total) return true;
+    return false;
+  }
+
   function renderHome() {
-    // Continue watching: merge recent bookmarks + history, dedupe by URL
     const seen = new Set();
     const continueItems = [];
     const combined = [
@@ -264,16 +492,53 @@
           </div>
           <h2 class="empty-title">Welcome to OpenReel</h2>
           <p class="empty-desc">Add the video websites you already use. OpenReel blocks ads, popups, and redirects while tracking your latest episodes.</p>
-          <button class="btn btn-primary" id="btnEmptyAddSite" type="button">Add Your First Website</button>
+          <div class="btn-row" style="max-width:300px;margin:0 auto;">
+            <button class="btn btn-primary" id="btnEmptyAddSite" type="button">Add Website</button>
+            <button class="btn" id="btnEmptyImport" type="button">Import Backup</button>
+          </div>
         </div>
       `;
       document.getElementById("btnEmptyAddSite").addEventListener("click", () => openAddSiteSheet());
+      document.getElementById("btnEmptyImport").addEventListener("click", () => { if (Native) Native.importBackup(); });
       return;
     }
 
     let html = "";
 
-    // 1. Continue Watching Shelf
+    // Dismissible AI Tracker hint card (once, only when no key saved)
+    if (!aiStatus.hasKey && !state.settings.aiHintSeen && state.settings.onboardingDone) {
+      html += `
+        <div class="card hint-card" id="cardAiHint">
+          <div class="setting-label" style="display:flex;align-items:center;gap:6px;">
+            <span class="ai-mark">${sparkleSvg(14)}</span> New: AI Tracker
+          </div>
+          <div class="setting-desc" style="margin:4px 0 12px;">
+            Fix wrong titles, covers &amp; episode numbers automatically when sites hide metadata. Uses your own free Gemini API key and learns reusable per-site rules.
+          </div>
+          <div class="btn-row">
+            <button class="btn btn-sm" id="btnDismissAiHint" type="button">Dismiss</button>
+            <button class="btn btn-primary btn-sm" id="btnOpenAiSettings" type="button">Open Settings</button>
+          </div>
+        </div>
+      `;
+    }
+
+    // Stale backup reminder (non-blocking, dismissible 14 days)
+    const fourteenDays = 14 * 24 * 60 * 60 * 1000;
+    const bannerDismissed = state.settings.backupBannerDismissedAt && (Date.now() - state.settings.backupBannerDismissedAt < fourteenDays);
+    if (!bannerDismissed && isBackupStale()) {
+      html += `
+        <div class="card hint-card" id="cardBackupReminder">
+          <div class="setting-label">Back up your library</div>
+          <div class="setting-desc" style="margin:4px 0 10px;">Your library has changed since your last export. Export a JSON backup before updating OpenReel.</div>
+          <div class="btn-row">
+            <button class="btn btn-sm" id="btnDismissBackupBanner" type="button">Later</button>
+            <button class="btn btn-primary btn-sm" id="btnQuickExport" type="button">Export JSON</button>
+          </div>
+        </div>
+      `;
+    }
+
     if (continueItems.length > 0) {
       html += `
         <section class="section">
@@ -287,7 +552,6 @@
       `;
     }
 
-    // 2. My Sites Shelf
     html += `
       <section class="section">
         <div class="section-header">
@@ -297,7 +561,7 @@
         <div class="shelf">
           ${state.sites.map((s) => `
             <div class="site-tile" data-open-url="${esc(s.url)}">
-              <div class="site-avatar" style="background:${esc(s.accentColor)}">
+              <div class="site-avatar" style="background:${safeColor(s.accentColor)}">
                 <span>${esc((s.name[0] || "S").toUpperCase())}</span>
               </div>
               <div class="site-name">${esc(s.name)}</div>
@@ -313,7 +577,6 @@
       </section>
     `;
 
-    // 3. Library Shelf
     if (state.bookmarks.length > 0) {
       html += `
         <section class="section">
@@ -328,7 +591,6 @@
       `;
     }
 
-    // 4. Recent History Shelf
     if (state.history.length > 0) {
       html += `
         <section class="section">
@@ -347,6 +609,28 @@
     bindCommonCardEvents();
     const quickAdd = document.getElementById("tileQuickAddSite");
     if (quickAdd) quickAdd.addEventListener("click", () => openAddSiteSheet());
+
+    const btnDismissAi = document.getElementById("btnDismissAiHint");
+    if (btnDismissAi) btnDismissAi.addEventListener("click", () => {
+      state.settings.aiHintSeen = true;
+      if (Native) Native.updateSettings(JSON.stringify({ aiHintSeen: true }));
+      renderHome();
+    });
+    const btnOpenAi = document.getElementById("btnOpenAiSettings");
+    if (btnOpenAi) btnOpenAi.addEventListener("click", () => {
+      state.settings.aiHintSeen = true;
+      if (Native) Native.updateSettings(JSON.stringify({ aiHintSeen: true }));
+      switchTab("settings");
+    });
+    const btnDismissBk = document.getElementById("btnDismissBackupBanner");
+    if (btnDismissBk) btnDismissBk.addEventListener("click", () => {
+      const now = Date.now();
+      state.settings.backupBannerDismissedAt = now;
+      if (Native) Native.updateSettings(JSON.stringify({ backupBannerDismissedAt: now }));
+      renderHome();
+    });
+    const btnQuickExp = document.getElementById("btnQuickExport");
+    if (btnQuickExp) btnQuickExp.addEventListener("click", () => { if (Native) Native.exportBackup(); });
   }
 
   function renderLibrary() {
@@ -420,7 +704,9 @@
         `;
       }
     } else {
-      contentHtml = `<div class="poster-grid">${filtered.map((b) => renderPosterCard(b, { isBookmark: true })).join("")}</div>`;
+      const shown = filtered.slice(0, 120);
+      contentHtml = `<div class="poster-grid">${shown.map((b) => renderPosterCard(b, { isBookmark: true })).join("")}</div>` +
+        (filtered.length > shown.length ? `<p class="setting-desc" style="text-align:center;margin-top:12px;">Showing first ${shown.length} of ${filtered.length} — search to narrow down.</p>` : "");
     }
 
     screenHost.innerHTML = `
@@ -453,9 +739,12 @@
     const searchInp = document.getElementById("inpLibSearch");
     searchInp.addEventListener("input", (e) => {
       librarySearch = e.target.value;
-      renderLibrary();
-      const el = document.getElementById("inpLibSearch");
-      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      if (libSearchTimer) clearTimeout(libSearchTimer);
+      libSearchTimer = setTimeout(() => {
+        renderLibrary();
+        const el = document.getElementById("inpLibSearch");
+        if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      }, 150);
     });
 
     screenHost.querySelectorAll("[data-cat]").forEach((btn) => {
@@ -502,7 +791,7 @@
       <div class="sites-grid">
         ${state.sites.map((s) => `
           <div class="site-card-full" data-open-url="${esc(s.url)}">
-            <div class="site-avatar" style="background:${esc(s.accentColor)}">
+            <div class="site-avatar" style="background:${safeColor(s.accentColor)}">
               <span>${esc((s.name[0] || "S").toUpperCase())}</span>
             </div>
             <div style="flex:1;min-width:0;">
@@ -567,7 +856,7 @@
       for (const h of items) {
         const timeStr = new Date(h.visitedAt).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
         const thumb = h.coverUrl
-          ? `<div class="history-thumb"><img src="${esc(h.coverUrl)}" alt="" loading="lazy" onerror="this.remove();" /></div>`
+          ? `<div class="history-thumb"><img src="${esc(h.coverUrl)}" alt="" loading="lazy" decoding="async" decoding="async" onerror="this.remove();" /></div>`
           : `<div class="history-thumb" style="background:${gradientForText(h.title)}">${esc((h.title[0] || "H").toUpperCase())}</div>`;
         listHtml += `
           <div class="history-row" data-open-url="${esc(h.url)}">
@@ -598,9 +887,12 @@
     const inp = document.getElementById("inpHistSearch");
     inp.addEventListener("input", (e) => {
       historySearch = e.target.value;
-      renderHistory();
-      const el = document.getElementById("inpHistSearch");
-      if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      if (histSearchTimer) clearTimeout(histSearchTimer);
+      histSearchTimer = setTimeout(() => {
+        renderHistory();
+        const el = document.getElementById("inpHistSearch");
+        if (el) { el.focus(); el.setSelectionRange(el.value.length, el.value.length); }
+      }, 150);
     });
 
     document.getElementById("btnClearHistory").addEventListener("click", () => {
@@ -623,10 +915,164 @@
     bindCommonCardEvents();
   }
 
+  function renderAiTrackerCard() {
+    const s = state.settings;
+    const hasKey = !!aiStatus.hasKey;
+    const mode = s.aiMode || "fallback";
+    const modeDescs = {
+      heuristics: "Never calls Gemini. Same tracking as before.",
+      fallback: "Built-in first. Gemini only fixes pages it can't read confidently. Recommended.",
+      always: "Gemini reads every tracked page. Most accurate, uses quota fastest."
+    };
+
+    let statusText = "No API key saved";
+    let statusColor = "var(--text-secondary)";
+    if (aiKeyTesting) {
+      statusText = "Testing key with Gemini…";
+      statusColor = "var(--accent)";
+    } else if (aiKeyDirty) {
+      statusText = "Key changed — tap Test Key to save";
+      statusColor = "var(--accent)";
+    } else if (hasKey && (aiStatus.keyState === "rejected" || aiStatus.keyState === "quota")) {
+      if (aiStatus.keyState === "rejected") {
+        statusText = `Key rejected · ••••${aiStatus.keyLast4 || ""}`;
+        statusColor = "var(--danger)";
+      } else {
+        statusText = `● Quota used · key ••••${aiStatus.keyLast4 || ""}`;
+        statusColor = "var(--accent)";
+      }
+    } else if (aiKeyStatusMsg) {
+      statusText = aiKeyStatusMsg;
+      statusColor = aiKeyStatusTone === "teal" ? "var(--teal)" : (aiKeyStatusTone === "amber" ? "var(--accent)" : "var(--danger)");
+    } else if (hasKey) {
+      if (aiStatus.keyState === "rejected") {
+        statusText = `Key rejected · ••••${aiStatus.keyLast4 || ""}`;
+        statusColor = "var(--danger)";
+      } else if (aiStatus.keyState === "quota") {
+        statusText = `● Quota used · key ••••${aiStatus.keyLast4 || ""}`;
+        statusColor = "var(--accent)";
+      } else {
+        statusText = `● Connected · key ••••${aiStatus.keyLast4 || ""}`;
+        statusColor = "var(--teal)";
+      }
+    }
+
+    const used = Number(aiStatus.quotaUsedToday || 0);
+    const limit = Number(aiStatus.quotaLimit || 500);
+    const pct = Math.min(100, Math.round((used / Math.max(limit, 1)) * 100));
+    const fillCls = pct >= 100 ? "full" : (pct >= 80 ? "warn" : "");
+    const rules = aiStatus.learnedRules || [];
+    const visibleRules = showAllRules ? rules : rules.slice(0, 8);
+    const dbg = aiStatus.lastExtraction;
+
+    return `
+      <div class="card">
+        <h3 class="card-title" style="display:flex;align-items:center;gap:6px;">
+          <span class="ai-mark">${sparkleSvg(14)}</span> AI Tracker
+        </h3>
+
+        <div class="setting-row">
+          <div>
+            <div class="setting-label">AI Tracker</div>
+            <div class="setting-desc">Fix wrong titles, covers &amp; episode numbers when auto-tracking guesses badly</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="swAiEnabled" ${s.aiEnabled && hasKey ? "checked" : ""} />
+            <span class="slider"></span>
+          </label>
+        </div>
+
+        <div class="field" style="margin-top:12px;">
+          <label for="inpAiKey">Gemini API Key</label>
+          <div class="key-row">
+            <input id="inpAiKey" type="password" autocomplete="off" autocapitalize="none" spellcheck="false"
+              value="${esc(aiKeyDraft)}"
+              placeholder="${hasKey ? `••••••••${esc(aiStatus.keyLast4)}` : "Paste Gemini API key"}" />
+            <button class="btn btn-sm" id="btnPasteAiKey" type="button">Paste</button>
+          </div>
+          <div class="setting-desc" style="color:${statusColor};margin-top:6px;">${esc(statusText)}</div>
+          <div class="setting-desc" style="margin-top:4px;">
+            Free key from Google AI Studio, in a separate project for OpenReel. Stored only on this device, sent only to Google. Page snapshots are sent when AI reads a page.
+          </div>
+        </div>
+
+        <div class="btn-row" style="margin-bottom:12px;">
+          <button class="btn btn-primary btn-sm" id="btnTestAiKey" type="button" ${aiKeyTesting ? "disabled" : ""}>
+            ${aiKeyTesting ? "Testing…" : "Test Key"}
+          </button>
+          ${hasKey ? `<button class="btn btn-danger btn-sm" id="btnRemoveAiKey" type="button">Remove</button>` : ""}
+        </div>
+
+        <div class="setting-row ${!s.aiEnabled || !hasKey ? "is-disabled" : ""}" style="flex-direction:column;align-items:stretch;">
+          <div class="setting-label">When to use AI</div>
+          <div class="setting-desc">${esc(modeDescs[mode] || modeDescs.fallback)}</div>
+          <div class="segmented segmented-3">
+            <button class="${mode === "heuristics" ? "active" : ""}" data-ai-mode="heuristics" type="button">Built-in only</button>
+            <button class="${mode === "fallback" ? "active" : ""}" data-ai-mode="fallback" type="button">AI fallback</button>
+            <button class="${mode === "always" ? "active" : ""}" data-ai-mode="always" type="button">AI always</button>
+          </div>
+        </div>
+
+        <div class="setting-row" style="flex-direction:column;align-items:stretch;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div class="setting-label">Gemini usage today</div>
+            <span class="count-pill">${used} / ${limit}</span>
+          </div>
+          <div class="setting-desc" style="${pct >= 100 ? "color:var(--accent);" : ""}">
+            ${pct >= 100 ? "Daily quota used up — built-in tracking until reset" : "Resets at midnight Pacific (Google free tier) · other apps on the same project aren't counted"}
+          </div>
+          <div class="quota-bar"><div class="quota-fill ${fillCls}" style="width:${pct}%"></div></div>
+        </div>
+
+        <div class="setting-row" style="flex-direction:column;align-items:stretch;">
+          <div style="display:flex;justify-content:space-between;align-items:center;">
+            <div class="setting-label">Learned site rules</div>
+            <span class="count-pill">${rules.length} ${rules.length === 1 ? "site" : "sites"}</span>
+          </div>
+          <div class="setting-desc">Sites Gemini has taught OpenReel to read without AI</div>
+          ${rules.length === 0 ? `<div class="setting-desc" style="margin-top:8px;">Nothing learned yet — rules appear after Gemini fixes a site.</div>` : `
+            <div style="margin-top:8px;">
+              ${visibleRules.map((r) => `
+                <div class="setting-row" style="padding:8px 0;">
+                  <div style="min-width:0;flex:1;">
+                    <div class="setting-label" style="font-size:13.5px;">${esc(r.domain)}</div>
+                    <div class="setting-desc">${esc(r.fields)} · learned ${esc(formatRelativeTime(r.learnedAt))} · used ${esc(r.uses)}×</div>
+                  </div>
+                  <button class="btn btn-sm" data-forget-rule="${esc(r.domain)}" type="button">Forget</button>
+                </div>
+              `).join("")}
+            </div>
+            ${rules.length > 8 ? `<button class="link-btn" id="btnToggleAllRules" type="button" style="align-self:flex-start;">${showAllRules ? "Show fewer" : `Show all ${rules.length} sites`}</button>` : ""}
+            ${rules.length >= 2 ? `<button class="btn btn-danger btn-block btn-sm" id="btnResetAllRules" type="button" style="margin-top:8px;">Reset All Learned Rules</button>` : ""}
+          `}
+        </div>
+
+        <div class="setting-row" style="flex-direction:column;align-items:stretch;border-bottom:none;">
+          <button class="link-btn" id="btnToggleDebug" type="button" style="align-self:flex-start;padding-left:0;">
+            ${showDebugBox ? "Hide last extraction debug" : "Last extraction debug"}
+          </button>
+          ${showDebugBox ? (dbg ? `
+            <div class="report-box" style="margin-top:6px;">
+              <div><strong>${esc(dbg.domain)}</strong> · ${esc(formatRelativeTime(dbg.timestamp))}</div>
+              <div>Method: ${esc(dbg.method)}</div>
+              <div>Title: ${esc(dbg.title || "—")} ${dbg.episodeLabel ? `(${esc(dbg.episodeLabel)})` : ""}</div>
+              <div>Cover: ${dbg.hasCover ? "Found" : "None"} · Confidence: ${Number(dbg.confidence || 0).toFixed(2)}</div>
+              <div>Quota today: ${used} / ${limit}${dbg.errorCode ? ` · Error: ${esc(dbg.errorCode)}` : ""}</div>
+              <button class="btn btn-sm" id="btnCopyDebug" type="button" style="margin-top:8px;">Copy</button>
+            </div>
+          ` : `<div class="setting-desc">No tracked page extracted yet in this session.</div>`) : ""}
+        </div>
+      </div>
+    `;
+  }
+
   function renderSettings() {
+    refreshAiStatus();
     const s = state.settings;
     const lists = filterStatus.lists || [];
     const disabledDomains = s.adBlockDisabledDomains || [];
+    const hasPreImport = !!(Native && Native.hasPreImportBackup && Native.hasPreImportBackup());
+    const stale = isBackupStale();
 
     screenHost.innerHTML = `
       <div class="card">
@@ -676,12 +1122,14 @@
         </div>
       </div>
 
+      ${renderAiTrackerCard()}
+
       <div class="card">
         <h3 class="card-title">Filter Subscriptions</h3>
         <div class="setting-row">
           <div>
             <div class="setting-label">OpenReel Built-in Shield</div>
-            <div class="setting-desc">Curated streaming ad, popunder & push-ad blocklist · Always active</div>
+            <div class="setting-desc">Curated streaming ad, popunder &amp; push-ad blocklist · Always active</div>
           </div>
           <span class="count-pill" style="color:var(--teal);">Active</span>
         </div>
@@ -705,7 +1153,7 @@
           ${disabledDomains.map((d) => `
             <div class="setting-row">
               <div class="setting-label">${esc(d)}</div>
-              <button class="btn" style="min-height:34px;padding:0 12px;font-size:12px;" data-reenable-dom="${esc(d)}" type="button">Re-enable</button>
+              <button class="btn btn-sm" data-reenable-dom="${esc(d)}" type="button">Re-enable</button>
             </div>
           `).join("")}
         </div>
@@ -726,19 +1174,25 @@
       </div>
 
       <div class="card">
-        <h3 class="card-title">Backup & Privacy</h3>
-        <p class="setting-desc" style="margin:0 0 12px;">All sites, bookmarks, categories, covers, and history are stored 100% locally on your device.</p>
+        <h3 class="card-title">Backup &amp; Privacy</h3>
+        <div class="setting-desc" style="margin:0 0 8px;color:${stale ? "var(--accent)" : "var(--text-secondary)"};">
+          ${s.lastExportAt ? `Last backup: ${esc(formatRelativeTime(s.lastExportAt))} · ${state.sites.length} sites` : "No backup yet"}
+        </div>
+        <p class="setting-desc" style="margin:0 0 12px;">
+          OpenReel updates can't install over the old version. To update: 1) Export a backup. 2) Uninstall OpenReel. 3) Install the new version. 4) Import your backup. Your API key is never in the backup — you'll re-enter it after updating.
+        </p>
         <div class="btn-row">
           <button class="btn" id="btnExportBackup" type="button">Export JSON</button>
           <button class="btn" id="btnImportBackup" type="button">Import JSON</button>
         </div>
+        ${hasPreImport ? `<button class="btn btn-sm btn-block" id="btnRestorePreImport" type="button" style="margin-top:10px;">Restore Pre-Import Snapshot</button>` : ""}
       </div>
 
       <div class="card">
         <h3 class="card-title">About OpenReel</h3>
         <div class="setting-row">
           <div class="setting-label">Version</div>
-          <div class="setting-desc">1.1.0 (Build 3)</div>
+          <div class="setting-desc">1.2.0 (Build 4)</div>
         </div>
         <div class="setting-row">
           <div class="setting-label">Package</div>
@@ -747,36 +1201,31 @@
       </div>
     `;
 
+    // Bind Ad Shield events
     document.getElementById("swAdGlobal").addEventListener("change", (e) => {
       state.settings.adBlockGlobal = e.target.checked;
       if (Native) Native.updateSettings(JSON.stringify({ adBlockGlobal: e.target.checked }));
       updateHeader();
     });
-
     document.getElementById("swAutoUpdate").addEventListener("change", (e) => {
       state.settings.autoUpdateLists = e.target.checked;
       if (Native) Native.updateSettings(JSON.stringify({ autoUpdateLists: e.target.checked }));
     });
-
     document.getElementById("swDesktopDefault").addEventListener("change", (e) => {
       state.settings.desktopModeDefault = e.target.checked;
       if (Native) Native.updateSettings(JSON.stringify({ desktopModeDefault: e.target.checked }));
     });
-
     document.getElementById("btnUpdateLists").addEventListener("click", () => {
       if (Native) Native.updateFilterLists();
       showToast("Downloading filter lists...");
     });
-
     document.getElementById("btnViewReports").addEventListener("click", () => openAdReportsSheet());
-
     screenHost.querySelectorAll("[data-list-toggle]").forEach((el) => {
       el.addEventListener("change", () => {
         if (Native) Native.setFilterListEnabled(el.dataset.listToggle, el.checked);
         showToast("Rebuilding filter index...");
       });
     });
-
     screenHost.querySelectorAll("[data-reenable-dom]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const dom = btn.dataset.reenableDom;
@@ -787,12 +1236,163 @@
       });
     });
 
+    // Bind AI Tracker events
+    const swAi = document.getElementById("swAiEnabled");
+    swAi.addEventListener("change", (e) => {
+      if (e.target.checked && !aiStatus.hasKey) {
+        e.target.checked = false;
+        showToast("Add a Gemini API key first");
+        const kInp = document.getElementById("inpAiKey");
+        if (kInp) kInp.focus();
+        return;
+      }
+      state.settings.aiEnabled = e.target.checked;
+      if (Native) Native.updateSettings(JSON.stringify({ aiEnabled: e.target.checked }));
+      renderSettings();
+    });
+
+    const inpAiKey = document.getElementById("inpAiKey");
+    inpAiKey.addEventListener("input", () => {
+      aiKeyDraft = inpAiKey.value;
+      aiKeyDirty = inpAiKey.value.trim().length > 0;
+      aiKeyStatusMsg = "";
+    });
+
+    document.getElementById("btnPasteAiKey").addEventListener("click", () => {
+      const pasted = Native && Native.pasteText ? Native.pasteText() : "";
+      if (pasted) {
+        inpAiKey.value = pasted.trim();
+        aiKeyDraft = inpAiKey.value;
+        aiKeyDirty = true;
+        showToast("Pasted from clipboard");
+      } else {
+        showToast("Clipboard is empty");
+      }
+    });
+
+    document.getElementById("btnTestAiKey").addEventListener("click", () => {
+      const val = inpAiKey.value.trim();
+      if (!val) {
+        showToast("Enter a Gemini API key first");
+        inpAiKey.focus();
+        return;
+      }
+      aiKeyTesting = true;
+      aiKeyStatusMsg = "";
+      renderSettings();
+      if (aiKeyTestTimer) clearTimeout(aiKeyTestTimer);
+      aiKeyTestTimer = setTimeout(() => {
+        if (aiKeyTesting) {
+          aiKeyTesting = false;
+          aiKeyStatusTone = "danger";
+          aiKeyStatusMsg = "Test timed out — check connection/VPN and try again.";
+          if (activeTab === "settings") renderSettings();
+        }
+      }, 30000);
+      if (Native && Native.testAndSaveAiKey) Native.testAndSaveAiKey(val);
+    });
+
+    const btnRemoveKey = document.getElementById("btnRemoveAiKey");
+    if (btnRemoveKey) {
+      btnRemoveKey.addEventListener("click", () => {
+        openSheet(`
+          <h3 class="sheet-title">Remove Gemini API Key?</h3>
+          <p class="setting-desc" style="margin:0 0 14px;">AI Tracker will turn off and your saved key will be erased from this device. Learned site rules stay saved.</p>
+          <div class="btn-row">
+            <button class="btn" id="btnCancelRmKey" type="button">Cancel</button>
+            <button class="btn btn-danger" id="btnConfirmRmKey" type="button">Remove Key</button>
+          </div>
+        `);
+        document.getElementById("btnCancelRmKey").addEventListener("click", closeSheet);
+        document.getElementById("btnConfirmRmKey").addEventListener("click", () => {
+          if (Native && Native.removeAiKey) Native.removeAiKey();
+          aiKeyDirty = false;
+          aiKeyDraft = "";
+          aiKeyStatusMsg = "";
+          closeSheet();
+          showToast("API key removed");
+          renderSettings();
+        });
+      });
+    }
+
+    screenHost.querySelectorAll("[data-ai-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextMode = btn.dataset.aiMode;
+        state.settings.aiMode = nextMode;
+        if (Native) Native.updateSettings(JSON.stringify({ aiMode: nextMode }));
+        renderSettings();
+      });
+    });
+
+    screenHost.querySelectorAll("[data-forget-rule]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dom = btn.dataset.forgetRule;
+        if (Native && Native.forgetLearnedRule) Native.forgetLearnedRule(dom);
+        showToast(`Forgot rule for ${dom}`);
+        renderSettings();
+      });
+    });
+
+    const btnToggleRules = document.getElementById("btnToggleAllRules");
+    if (btnToggleRules) {
+      btnToggleRules.addEventListener("click", () => {
+        showAllRules = !showAllRules;
+        renderSettings();
+      });
+    }
+
+    const btnResetRules = document.getElementById("btnResetAllRules");
+    if (btnResetRules) {
+      btnResetRules.addEventListener("click", () => {
+        openSheet(`
+          <h3 class="sheet-title">Reset All Learned Rules?</h3>
+          <p class="setting-desc" style="margin:0 0 14px;">OpenReel will re-learn each site with Gemini next time. This uses quota.</p>
+          <div class="btn-row">
+            <button class="btn" id="btnCancelResetRules" type="button">Cancel</button>
+            <button class="btn btn-danger" id="btnConfirmResetRules" type="button">Reset All</button>
+          </div>
+        `);
+        document.getElementById("btnCancelResetRules").addEventListener("click", closeSheet);
+        document.getElementById("btnConfirmResetRules").addEventListener("click", () => {
+          if (Native && Native.resetLearnedRules) Native.resetLearnedRules();
+          closeSheet();
+          showToast("All learned rules cleared");
+          renderSettings();
+        });
+      });
+    }
+
+    document.getElementById("btnToggleDebug").addEventListener("click", () => {
+      showDebugBox = !showDebugBox;
+      renderSettings();
+    });
+
+    const btnCopyDbg = document.getElementById("btnCopyDebug");
+    if (btnCopyDbg) {
+      btnCopyDbg.addEventListener("click", () => {
+        if (Native) Native.copyText(JSON.stringify(aiStatus.lastExtraction, null, 2));
+      });
+    }
+
+    // Bind Backup events
     document.getElementById("btnExportBackup").addEventListener("click", () => {
       if (Native) Native.exportBackup();
     });
     document.getElementById("btnImportBackup").addEventListener("click", () => {
       if (Native) Native.importBackup();
     });
+    const btnRestore = document.getElementById("btnRestorePreImport");
+    if (btnRestore) {
+      btnRestore.addEventListener("click", () => {
+        if (Native && Native.restorePreImportBackup && Native.restorePreImportBackup()) {
+          showToast("Pre-import library restored");
+          renderSettings();
+        } else {
+          showToast("Could not restore snapshot");
+        }
+      });
+    }
   }
 
   function bindCommonCardEvents() {
@@ -847,7 +1447,7 @@
   }
 
   function openEditSiteSheet(site) {
-    const adDisabled = (state.settings.adBlockDisabledDomains || []).some((d) => site.domain.endsWith(d));
+    const adDisabled = (state.settings.adBlockDisabledDomains || []).some((d) => site.domain === d || site.domain.endsWith("." + d));
     openSheet(`
       <h3 class="sheet-title">Edit Website</h3>
       <div class="field">
@@ -906,14 +1506,38 @@
   }
 
   function openEditBookmarkSheet(bm) {
-    // Collect unique seen covers from Library & History
+    activeEditBookmark = bm;
+    refreshAiStatus();
     const seenCovers = Array.from(new Set([
       ...state.bookmarks.map((b) => b.coverUrl),
       ...state.history.map((h) => h.coverUrl)
     ].filter((u) => u && u.trim()))).slice(0, 20);
 
+    const hasKey = !!aiStatus.hasKey;
+    const quotaOut = (aiStatus.quotaUsedToday || 0) >= (aiStatus.quotaLimit || 500);
+    const bothPinned = !!bm.customTitle && !!bm.coverPinned;
+    const fixDisabled = !hasKey || bothPinned;
+    let fixDesc = "Uses Gemini to fill unlocked title & cover fields.";
+    if (!hasKey) fixDesc = "Add a Gemini API key in Settings → AI Tracker to use this.";
+    else if (bothPinned) fixDesc = "Title and cover are both pinned. Unpin to update with AI.";
+    else if (quotaOut) fixDesc = "Local count says daily quota may be used up — you can still try; Google decides.";
+    else if (bm.lastExtractMethod) {
+      const methodLabel = { ai: "Gemini AI", rule: "learned site rule", builtin: "built-in tracker" }[bm.lastExtractMethod] || bm.lastExtractMethod;
+      fixDesc = `Last read via ${methodLabel} (confidence ${Number(bm.lastConfidence || 0).toFixed(2)}).`;
+    }
+
+    const hasRuleForDom = (aiStatus.learnedRules || []).some((r) =>
+      bm.domain === r.domain || (bm.domain || "").endsWith("." + r.domain));
+
     openSheet(`
       <h3 class="sheet-title">Edit Bookmark</h3>
+      <div style="margin-bottom:14px;">
+        <button class="btn btn-block" id="btnFixBmAi" type="button" ${fixDisabled ? "disabled" : ""} style="color:var(--teal);border-color:rgba(45,212,191,0.35);">
+          ${sparkleSvg(14)} Fix Title &amp; Cover with AI
+        </button>
+        <div id="txtFixBmDesc" class="setting-desc" style="margin-top:5px;">${esc(fixDesc)}</div>
+      </div>
+
       <div class="field">
         <label for="inpBmTitle">Title (custom title stays locked during auto-track)</label>
         <input id="inpBmTitle" type="text" value="${esc(bm.title)}" />
@@ -928,7 +1552,7 @@
       <div class="setting-row" style="margin-bottom:12px;">
         <div>
           <div class="setting-label">Auto-Track Latest Episode</div>
-          <div class="setting-desc">Automatically update URL & title when navigating</div>
+          <div class="setting-desc">Automatically update URL &amp; title when navigating</div>
         </div>
         <label class="switch">
           <input type="checkbox" id="swBmTrack" ${bm.autoTrack ? "checked" : ""} />
@@ -943,13 +1567,14 @@
         <button class="btn" id="btnPickGallery" type="button" style="font-size:13px;">Device Gallery</button>
         <button class="btn" id="btnResetCover" type="button" style="font-size:13px;">Reset to Auto</button>
       </div>
+      ${hasRuleForDom ? `<button class="btn btn-sm btn-block" id="btnForgetBmRule" type="button" style="margin-bottom:12px;">Forget rule for ${esc(bm.domain)}</button>` : ""}
       ${seenCovers.length > 0 ? `
         <div class="field">
           <label>Pick from Seen Covers</label>
           <div class="cover-picker-grid">
             ${seenCovers.map((u) => `
               <div class="cover-thumb-opt ${bm.coverUrl === u ? "selected" : ""}" data-pick-cover="${esc(u)}">
-                <img src="${esc(u)}" alt="" loading="lazy" />
+                <img src="${esc(u)}" alt="" loading="lazy" decoding="async" />
               </div>
             `).join("")}
           </div>
@@ -963,6 +1588,33 @@
 
     let selectedCover = null;
     let resetCover = false;
+
+    const btnFixAi = document.getElementById("btnFixBmAi");
+    if (btnFixAi && !fixDisabled) {
+      btnFixAi.addEventListener("click", () => {
+        btnFixAi.disabled = true;
+        btnFixAi.innerHTML = `${sparkleSvg(14)} Asking Gemini…`;
+        pendingFixBookmarkId = bm.id;
+        if (aiFixTimer) clearTimeout(aiFixTimer);
+        aiFixTimer = setTimeout(() => {
+          pendingFixBookmarkId = "";
+          const b2 = document.getElementById("btnFixBmAi");
+          if (b2) { b2.disabled = false; b2.innerHTML = `${sparkleSvg(14)} Fix Title &amp; Cover with AI`; }
+          const d2 = document.getElementById("txtFixBmDesc");
+          if (d2) { d2.style.color = "var(--danger)"; d2.textContent = "Gemini timed out — open the page first, then try again."; }
+        }, 45000);
+        if (Native && Native.fixBookmarkWithAi) Native.fixBookmarkWithAi(bm.id);
+      });
+    }
+
+    const btnForgetBmRule = document.getElementById("btnForgetBmRule");
+    if (btnForgetBmRule) {
+      btnForgetBmRule.addEventListener("click", () => {
+        if (Native && Native.forgetLearnedRule) Native.forgetLearnedRule(bm.domain);
+        showToast(`Forgot rule for ${bm.domain}`);
+        btnForgetBmRule.remove();
+      });
+    }
 
     sheetContent.querySelectorAll("[data-pick-cover]").forEach((el) => {
       el.addEventListener("click", () => {
@@ -1006,7 +1658,19 @@
       const typedCover = document.getElementById("inpBmCover").value.trim();
 
       const patch = { categoryId, autoTrack };
-      if (title && title !== bm.title) patch.title = title;
+      const ai = (aiFilled && aiFilled.bookmarkId === bm.id) ? aiFilled : null;
+      if (title && title !== bm.title) {
+        patch.title = title;
+        patch.customTitle = !(ai && title === ai.title && !bm.customTitle);
+      }
+      if (ai && title === ai.title) {
+        if (ai.showTitle) patch.showTitle = ai.showTitle;
+        patch.season = ai.season || 0;
+        patch.episode = ai.episode || 0;
+        patch.episodeLabel = ai.episodeLabel || "";
+        patch.lastExtractMethod = "ai";
+        patch.lastConfidence = ai.confidence || 0;
+      }
       if (resetCover) {
         patch.resetCover = true;
       } else if (selectedCover) {
@@ -1014,7 +1678,7 @@
         patch.coverPinned = true;
       } else if (typedCover && typedCover !== bm.coverUrl) {
         patch.coverUrl = typedCover;
-        patch.coverPinned = true;
+        patch.coverPinned = !(ai && typedCover === ai.coverUrl && !bm.coverPinned);
       }
 
       if (Native) {
@@ -1039,8 +1703,8 @@
           <div class="setting-row">
             <div class="setting-label">${esc(c.name)}</div>
             <div style="display:flex;gap:8px;">
-              <button class="btn" style="min-height:34px;padding:0 10px;font-size:12px;" data-ren-cat="${esc(c.id)}" data-ren-name="${esc(c.name)}" type="button">Rename</button>
-              <button class="btn btn-danger" style="min-height:34px;padding:0 10px;font-size:12px;" data-del-cat="${esc(c.id)}" type="button">Delete</button>
+              <button class="btn btn-sm" data-ren-cat="${esc(c.id)}" data-ren-name="${esc(c.name)}" type="button">Rename</button>
+              <button class="btn btn-danger btn-sm" data-del-cat="${esc(c.id)}" type="button">Delete</button>
             </div>
           </div>
         `).join("")}
@@ -1130,7 +1794,7 @@
       </div>
       <div class="setting-row">
         <div>
-          <div class="setting-label">2. Aggressive Ad & Popup Shield</div>
+          <div class="setting-label">2. Aggressive Ad &amp; Popup Shield</div>
           <div class="setting-desc">Blocks popunders, click-catcher overlays, ad subdomains, push prompts, and external app redirects.</div>
         </div>
       </div>
@@ -1140,12 +1804,22 @@
           <div class="setting-desc">Bookmark a show once — OpenReel automatically updates it to the latest episode you reach.</div>
         </div>
       </div>
-      <button class="btn btn-primary btn-block" id="btnFinishOnboarding" type="button" style="margin-top:16px;">Get Started</button>
+      <div class="btn-row" style="margin-top:16px;">
+        <button class="btn" id="btnOnboardImport" type="button">Import Backup</button>
+        <button class="btn btn-primary" id="btnFinishOnboarding" type="button">Get Started</button>
+      </div>
     `);
+    document.getElementById("btnOnboardImport").addEventListener("click", () => {
+      state.settings.onboardingDone = true;
+      if (Native) Native.updateSettings(JSON.stringify({ onboardingDone: true }));
+      closeSheet();
+      if (Native) Native.importBackup();
+    });
     document.getElementById("btnFinishOnboarding").addEventListener("click", () => {
       state.settings.onboardingDone = true;
       if (Native) Native.updateSettings(JSON.stringify({ onboardingDone: true }));
       closeSheet();
+      render();
     });
   }
 

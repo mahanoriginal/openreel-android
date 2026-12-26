@@ -7,6 +7,7 @@ import android.app.DownloadManager
 import android.app.PictureInPictureParams
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
@@ -61,6 +62,13 @@ import com.mahanoriginal.openreel.adblock.FilterEngine
 import com.mahanoriginal.openreel.adblock.FilterListManager
 import com.mahanoriginal.openreel.browser.BrowserBridge
 import com.mahanoriginal.openreel.data.StorageManager
+import com.mahanoriginal.openreel.tracker.ExtractionCache
+import com.mahanoriginal.openreel.tracker.GeminiClient
+import com.mahanoriginal.openreel.tracker.HeuristicExtractor
+import com.mahanoriginal.openreel.tracker.PerfBudget
+import com.mahanoriginal.openreel.tracker.RuleEngine
+import com.mahanoriginal.openreel.tracker.SecretKeyStore
+import com.mahanoriginal.openreel.tracker.TrackerCoordinator
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
@@ -69,7 +77,9 @@ import java.text.SimpleDateFormat
 import java.util.Collections
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : Activity() {
 
@@ -89,6 +99,15 @@ class MainActivity : Activity() {
     private lateinit var filterEngine: FilterEngine
     private lateinit var filterListManager: FilterListManager
 
+    // Lazy v1.2.0 tracker components (zero startup work before first frame)
+    private val secretKeyStore: SecretKeyStore by lazy { SecretKeyStore(applicationContext) }
+    private val extractionCache: ExtractionCache by lazy { ExtractionCache(applicationContext) }
+    private val geminiClient: GeminiClient by lazy { GeminiClient(applicationContext, secretKeyStore) }
+    private val trackerCoordinator: TrackerCoordinator by lazy {
+        TrackerCoordinator(applicationContext, storage, extractionCache, secretKeyStore, geminiClient)
+    }
+    private val ioExecutor = Executors.newSingleThreadExecutor()
+
     private lateinit var uiWebView: WebView
     private lateinit var browserContainer: LinearLayout
     private lateinit var browserToolbar: LinearLayout
@@ -98,6 +117,7 @@ class MainActivity : Activity() {
     private lateinit var errorOverlay: LinearLayout
     private lateinit var txtErrorMessage: TextView
     private lateinit var btnRetryLoad: Button
+    private lateinit var txtTrackerStatus: TextView
 
     private lateinit var btnCloseBrowser: ImageButton
     private lateinit var btnBack: ImageButton
@@ -135,18 +155,80 @@ class MainActivity : Activity() {
     @Volatile
     private var desktopMode: Boolean = false
 
+    @Volatile private var uiStateDirty = false
+    @Volatile private var uiAiDirty = false
+    private val lastSnapshotAtMs = AtomicLong(0L)
+    private val keyOpGeneration = AtomicLong(0L)
+    private val lastAdsUiAtMs = AtomicLong(0L)
+    @Volatile private var cachedShieldKey: String = ""
+    @Volatile private var cachedShieldScript: String = ""
+
     private val sessionAdsBlocked = AtomicInteger(0)
     private val sessionBlockedHosts: MutableSet<String> =
         Collections.synchronizedSet(LinkedHashSet())
     private var lastToastTime: Long = 0L
 
+    private val trackerHostCallbacks = object : TrackerCoordinator.HostCallbacks {
+        override fun onBookmarkMetadataApplied(
+            bookmarkId: String,
+            title: String,
+            episodeLabel: String,
+            showToastMsg: String?
+        ) {
+            runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            if (activeBookmarkId == bookmarkId && title.isNotBlank()) {
+                currentPageTitle = title
+                updateToolbarState(currentBrowserUrl, title)
+            }
+            if (!showToastMsg.isNullOrBlank()) {
+                Toast.makeText(this@MainActivity, showToastMsg, Toast.LENGTH_SHORT).show()
+            }
+            notifyUiStateChanged()
+            notifyUiAiStatus()
+            }
+        }
+
+        override fun onShowFloatingStatus(text: String?) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (text.isNullOrBlank()) {
+                    txtTrackerStatus.visibility = View.GONE
+                } else if (browserContainer.visibility == View.VISIBLE) {
+                    txtTrackerStatus.text = text
+                    txtTrackerStatus.visibility = View.VISIBLE
+                }
+            }
+        }
+
+        override fun onOneTimeNotice(message: String) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                Toast.makeText(this@MainActivity, message, Toast.LENGTH_LONG).show()
+                notifyUiAiStatus()
+            }
+        }
+
+        override fun onEvaluateRuleInWebView(reqId: String, ruleFieldsJson: String) {
+            runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            val quotedId = JSONObject.quote(reqId)
+            val quotedFields = JSONObject.quote(ruleFieldsJson)
+            val js = "(function(){try{var r=window.__openReelRunRule?window.__openReelRunRule($quotedFields):'{}';if(window.OpenReelBridge&&window.OpenReelBridge.onRuleValidationResult){window.OpenReelBridge.onRuleValidationResult($quotedId,r);}}catch(e){if(window.OpenReelBridge&&window.OpenReelBridge.onRuleValidationResult){window.OpenReelBridge.onRuleValidationResult($quotedId,'{}');}}})();"
+            browserWebView.evaluateJavascript(js, null)
+            }
+        }
+
+        override fun getBrowserUserAgent(): String {
+            return if (desktopMode) DESKTOP_UA else MOBILE_UA
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
 
-        if (BuildConfig.DEBUG) {
-            WebView.setWebContentsDebuggingEnabled(true)
-        }
+        WebView.setWebContentsDebuggingEnabled(false)
 
         storage = StorageManager(applicationContext)
         filterEngine = FilterEngine()
@@ -175,6 +257,7 @@ class MainActivity : Activity() {
         errorOverlay = findViewById(R.id.errorOverlay)
         txtErrorMessage = findViewById(R.id.txtErrorMessage)
         btnRetryLoad = findViewById(R.id.btnRetryLoad)
+        txtTrackerStatus = findViewById(R.id.txtTrackerStatus)
 
         btnCloseBrowser = findViewById(R.id.btnCloseBrowser)
         btnBack = findViewById(R.id.btnBack)
@@ -205,7 +288,7 @@ class MainActivity : Activity() {
             allowFileAccess = true
             allowContentAccess = true
             mediaPlaybackRequiresUserGesture = false
-            cacheMode = WebSettings.LOAD_NO_CACHE
+            cacheMode = WebSettings.LOAD_DEFAULT
         }
         uiWebView.addJavascriptInterface(AppUiBridge(), "OpenReelNative")
         uiWebView.webViewClient = object : WebViewClient() {
@@ -259,6 +342,44 @@ class MainActivity : Activity() {
                     if (bId != null && url.equals(currentBrowserUrl, ignoreCase = true)) {
                         storage.updateBookmarkPlaybackPosition(bId, seconds)
                     }
+                },
+                onTrackerSnapshotCb = { snapshotJson ->
+                    if (snapshotJson.length <= PerfBudget.MAX_BRIDGE_PAYLOAD_BYTES) {
+                        val nowMs = System.currentTimeMillis()
+                        val prevMs = lastSnapshotAtMs.get()
+                        if (nowMs - prevMs >= 700L && lastSnapshotAtMs.compareAndSet(prevMs, nowMs)) {
+                            val snapUrl = try {
+                                JSONObject(snapshotJson).optString("url", "")
+                            } catch (_: Exception) { "" }
+                            val snapReg = DomainUtils.getRegistrableDomain(DomainUtils.extractHost(snapUrl))
+                            val curReg = DomainUtils.getRegistrableDomain(DomainUtils.extractHost(currentBrowserUrl))
+                            val bmReg = activeBookmarkId?.let { storage.getBookmarkById(it)?.domain }
+                                ?.let { DomainUtils.getRegistrableDomain(it) } ?: ""
+                            val domainOk = snapReg.isNotEmpty() &&
+                                (snapReg == curReg || (bmReg.isNotEmpty() && snapReg == bmReg))
+                            if (domainOk && (snapUrl.startsWith("http://") || snapUrl.startsWith("https://"))) {
+                                runOnUiThread {
+                                    if (snapUrl != currentBrowserUrl && snapReg == curReg) {
+                                        currentBrowserUrl = snapUrl
+                                        if (activeBookmarkId != null) {
+                                            trackerCoordinator.bumpNavigationGeneration()
+                                        }
+                                        updateToolbarState(snapUrl, currentPageTitle)
+                                    }
+                                    val gen = trackerCoordinator.getCurrentGeneration()
+                                    trackerCoordinator.handleSnapshotAsync(
+                                        snapshotJson = snapshotJson,
+                                        activeBookmarkId = activeBookmarkId,
+                                        expectedGen = gen,
+                                        callbacks = trackerHostCallbacks
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                onRuleValidationResultCb = { reqId, resultJson ->
+                    trackerCoordinator.onRuleValidationResult(reqId, resultJson)
                 }
             ),
             "OpenReelBridge"
@@ -300,6 +421,23 @@ class MainActivity : Activity() {
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val reqUrl = request?.url?.toString() ?: return null
+                if (!reqUrl.startsWith("http://") && !reqUrl.startsWith("https://")) return null
+                val headers = request.requestHeaders
+                if (headers != null && (headers.containsKey("Range") || headers.containsKey("range"))) return null
+                val accept = headers?.get("Accept") ?: headers?.get("accept") ?: ""
+                if (accept.startsWith("video/") || accept.startsWith("audio/") ||
+                    accept.contains("text/vtt") || accept.contains("application/x-mpegURL") ||
+                    accept.contains("application/vnd.apple.mpegurl")
+                ) return null
+                val lowerPath = reqUrl.substringBefore('?').lowercase()
+                if (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".m4v") ||
+                    lowerPath.endsWith(".webm") || lowerPath.endsWith(".mov") ||
+                    lowerPath.endsWith(".m3u8") || lowerPath.endsWith(".mpd") ||
+                    lowerPath.endsWith(".ts") || lowerPath.endsWith(".m4s") ||
+                    lowerPath.endsWith(".mp3") || lowerPath.endsWith(".m4a") ||
+                    lowerPath.endsWith(".aac") || lowerPath.endsWith(".ogg") ||
+                    lowerPath.endsWith(".vtt") || lowerPath.endsWith(".srt")
+                ) return null
                 val pageUrl = currentBrowserUrl
                 val pageHost = DomainUtils.extractHost(pageUrl)
 
@@ -367,21 +505,13 @@ class MainActivity : Activity() {
                 super.onPageStarted(view, url, favicon)
                 if (url.isNullOrBlank()) return
                 errorOverlay.visibility = View.GONE
+                txtTrackerStatus.visibility = View.GONE
                 currentBrowserUrl = url
                 currentPageCover = ""
+                trackerCoordinator.bumpNavigationGeneration()
+                trackerCoordinator.clearLastSnapshot()
                 updateToolbarState(url, view?.title ?: "")
                 injectShieldScript(view, url)
-            }
-
-            override fun onLoadResource(view: WebView?, url: String?) {
-                super.onLoadResource(view, url)
-                // Re-ensure cosmetic style on early resource loads
-                if (view != null && currentBrowserUrl.isNotEmpty()) {
-                    val host = DomainUtils.extractHost(currentBrowserUrl)
-                    if (storage.isAdBlockEnabledForDomain(host) && (url?.endsWith(".js") == true)) {
-                        // Light check only when needed
-                    }
-                }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -405,7 +535,6 @@ class MainActivity : Activity() {
                     }
                 }
 
-                CookieManager.getInstance().flush()
             }
 
             override fun onReceivedError(
@@ -425,9 +554,11 @@ class MainActivity : Activity() {
         browserWebView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 if (newProgress in 1..99) {
-                    browserProgress.visibility = View.VISIBLE
-                    browserProgress.progress = newProgress
-                } else {
+                    if (browserProgress.visibility != View.VISIBLE) browserProgress.visibility = View.VISIBLE
+                    if (kotlin.math.abs(browserProgress.progress - newProgress) >= 2) {
+                        browserProgress.progress = newProgress
+                    }
+                } else if (browserProgress.visibility != View.GONE) {
                     browserProgress.visibility = View.GONE
                 }
             }
@@ -573,6 +704,7 @@ class MainActivity : Activity() {
                 activeBookmarkId = existing.id
                 Toast.makeText(this, "Already in Library", Toast.LENGTH_SHORT).show()
                 updateToolbarState(currentBrowserUrl, currentPageTitle)
+                injectShieldScript(browserWebView, currentBrowserUrl)
             } else {
                 val created = storage.addOrUpdateBookmark(
                     url = currentBrowserUrl,
@@ -582,6 +714,7 @@ class MainActivity : Activity() {
                 activeBookmarkId = created.id
                 Toast.makeText(this, "Saved to Library (Auto-track ON)", Toast.LENGTH_SHORT).show()
                 updateToolbarState(currentBrowserUrl, currentPageTitle)
+                injectShieldScript(browserWebView, currentBrowserUrl)
                 notifyUiStateChanged()
             }
         }
@@ -637,11 +770,17 @@ class MainActivity : Activity() {
         popup.menu.add(0, 2, 1, "Find in Page")
         popup.menu.add(0, 3, 2, if (siteAdBlockOn) "Disable Ad-Block for $reg" else "Enable Ad-Block for $reg")
         popup.menu.add(0, 4, 3, "Report Ad on This Page")
-        popup.menu.add(0, 5, 4, "Share Link")
-        popup.menu.add(0, 6, 5, "Copy Link")
-        popup.menu.add(0, 7, 6, "Clear Data for $reg")
+        val fixItem = popup.menu.add(0, 9, 4, "✦ Fix Tracking with AI")
+        fixItem.isEnabled = secretKeyStore.hasKey()
+        val hasRule = storage.getLearnedRules().any { it.domain.equals(reg, ignoreCase = true) }
+        if (hasRule) {
+            popup.menu.add(0, 10, 5, "Forget Rule for $reg")
+        }
+        popup.menu.add(0, 5, 6, "Share Link")
+        popup.menu.add(0, 6, 7, "Copy Link")
+        popup.menu.add(0, 7, 8, "Clear Data for $reg")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            popup.menu.add(0, 8, 7, "Picture-in-Picture")
+            popup.menu.add(0, 8, 9, "Picture-in-Picture")
         }
 
         popup.setOnMenuItemClickListener { item ->
@@ -671,10 +810,59 @@ class MainActivity : Activity() {
                 6 -> copyTextToClipboard("URL", currentBrowserUrl)
                 7 -> clearSiteData(currentBrowserUrl)
                 8 -> enterPiPModeIfSupported()
+                9 -> triggerBrowserFixWithAi()
+                10 -> {
+                    storage.deleteLearnedRulesByDomain(reg)
+                    trackerCoordinator.forgetDomain(reg)
+                    Toast.makeText(this, "Forgot rule for $reg", Toast.LENGTH_SHORT).show()
+                    notifyUiAiStatus()
+                }
             }
             true
         }
         popup.show()
+    }
+
+    private fun triggerBrowserFixWithAi() {
+        val url = currentBrowserUrl
+        if (url.isBlank()) return
+        if (!secretKeyStore.hasKey()) {
+            Toast.makeText(this, "Add a Gemini API key in Settings → AI Tracker", Toast.LENGTH_SHORT).show()
+            return
+        }
+        // Trigger a fresh snapshot first if needed, then run manual AI fix
+        browserWebView.evaluateJavascript(
+            "if(window.__openReelCollectAndSend){window.__openReelCollectAndSend('manual');}",
+            null
+        )
+        browserWebView.postDelayed({
+            val bId = activeBookmarkId ?: storage.findBookmarkByUrl(url)?.id
+            trackerCoordinator.manualFixWithAiAsync(
+                bookmarkId = bId,
+                url = url,
+                snapshotOverride = null,
+                commitToBookmark = bId != null,
+                callbacks = trackerHostCallbacks
+            ) { outcome ->
+                if (outcome.ok) {
+                    val shortTitle = outcome.title.take(32)
+                    val msg = if (outcome.episodeLabel.isNotBlank()) {
+                        "✦ Updated: $shortTitle · ${outcome.episodeLabel}"
+                    } else {
+                        "✦ Updated: $shortTitle"
+                    }
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    if (outcome.title.isNotBlank()) {
+                        currentPageTitle = outcome.title
+                        updateToolbarState(url, outcome.title)
+                    }
+                    notifyUiStateChanged()
+                } else {
+                    Toast.makeText(this, outcome.message.ifBlank { "Gemini didn't answer — try again" }, Toast.LENGTH_SHORT).show()
+                }
+                notifyUiAiStatus()
+            }
+        }, 350L)
     }
 
     private fun reportAdOnCurrentPage() {
@@ -718,6 +906,16 @@ class MainActivity : Activity() {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
         cm.setPrimaryClip(ClipData.newPlainText(label, text))
         Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun readClipboardText(): String {
+        return try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = cm.primaryClip ?: return ""
+            if (clip.itemCount > 0) clip.getItemAt(0).coerceToText(this)?.toString()?.trim().orEmpty() else ""
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     private fun clearSiteData(url: String) {
@@ -781,7 +979,11 @@ class MainActivity : Activity() {
         sessionBlockedHosts.clear()
         txtAdsBlocked.text = "0"
         errorOverlay.visibility = View.GONE
+        txtTrackerStatus.visibility = View.GONE
         closeFindInPage()
+
+        trackerCoordinator.bumpNavigationGeneration()
+        trackerCoordinator.clearLastSnapshot()
 
         desktopMode = storage.getSettings().desktopModeDefault
         browserWebView.settings.userAgentString = if (desktopMode) DESKTOP_UA else MOBILE_UA
@@ -790,12 +992,17 @@ class MainActivity : Activity() {
         browserContainer.visibility = View.VISIBLE
         uiWebView.visibility = View.GONE
         updateToolbarState(url, currentPageTitle)
+        browserWebView.onResume()
         browserWebView.loadUrl(url)
     }
 
     private fun closeBrowser() {
         exitFullscreenVideo()
         closeFindInPage()
+        txtTrackerStatus.visibility = View.GONE
+        trackerCoordinator.bumpNavigationGeneration()
+        trackerCoordinator.clearLastSnapshot()
+        try { browserWebView.onPause() } catch (_: Exception) {}
         browserWebView.stopLoading()
         browserWebView.loadUrl("about:blank")
         browserWebView.clearHistory()
@@ -804,7 +1011,10 @@ class MainActivity : Activity() {
         activeBookmarkId = null
         currentBrowserUrl = ""
         CookieManager.getInstance().flush()
-        notifyUiStateChanged()
+        uiStateDirty = false
+        uiAiDirty = false
+        notifyUiStateChanged(force = true)
+        notifyUiAiStatus(force = true)
     }
 
     private fun closeFindInPage() {
@@ -815,24 +1025,31 @@ class MainActivity : Activity() {
     }
 
     private fun handlePageMetadataUpdate(url: String, title: String, coverUrl: String) {
-        if (url.isBlank() || !url.startsWith("http")) return
-        currentBrowserUrl = url
-        if (title.isNotBlank()) currentPageTitle = title
-        if (coverUrl.isNotBlank()) currentPageCover = coverUrl
-
-        updateToolbarState(url, currentPageTitle)
-        storage.recordHistory(url, currentPageTitle, currentPageCover)
-
-        val bId = activeBookmarkId
-        if (bId != null) {
-            storage.trackBookmarkNavigation(
-                bookmarkId = bId,
-                newUrl = url,
-                newTitle = currentPageTitle,
-                newCoverUrl = currentPageCover,
-                forceManual = false
-            )
+        if (url.isBlank() || (!url.startsWith("http://") && !url.startsWith("https://"))) return
+        val urlReg = DomainUtils.getRegistrableDomain(DomainUtils.extractHost(url))
+        val curReg = DomainUtils.getRegistrableDomain(DomainUtils.extractHost(currentBrowserUrl))
+        if (urlReg.isEmpty() || (curReg.isNotEmpty() && urlReg != curReg)) return
+        val host = DomainUtils.extractHost(url)
+        val cleanTitle = title.trim().take(200)
+        val cleanCover = if (HeuristicExtractor.isSaneCoverUrl(coverUrl) &&
+            !Regex("(?i)(favicon|apple-touch-icon|/icon|logo)").containsMatchIn(coverUrl)
+        ) coverUrl else ""
+        if (activeBookmarkId != null) {
+            // Tracked pages: coordinator owns bookmark/history writes. Toolbar only.
+            currentBrowserUrl = url
+            if (cleanTitle.isNotBlank() && HeuristicExtractor.isSaneTitle(cleanTitle, "", host)) {
+                currentPageTitle = cleanTitle
+            }
+            if (cleanCover.isNotBlank()) currentPageCover = cleanCover
+            updateToolbarState(url, currentPageTitle)
+            return
         }
+        currentBrowserUrl = url
+        if (cleanTitle.isNotBlank()) currentPageTitle = cleanTitle
+        if (cleanCover.isNotBlank()) currentPageCover = cleanCover
+        updateToolbarState(url, currentPageTitle)
+        val histTitle = if (HeuristicExtractor.isSaneTitle(currentPageTitle, "", host)) currentPageTitle else host
+        storage.recordHistory(url, histTitle, currentPageCover)
     }
 
     private fun updateToolbarState(url: String, title: String) {
@@ -855,17 +1072,43 @@ class MainActivity : Activity() {
         val enabled = storage.isAdBlockEnabledForDomain(host)
         val selectors = if (enabled) filterEngine.getCosmeticSelectorsForHost(host) else emptyList()
         val scriptlets = if (enabled) filterEngine.getScriptletsForHost(host) else emptyList()
-        val js = CosmeticScriptBuilder.buildEarlyShieldScript(selectors, scriptlets, enabled)
+        val bm = activeBookmarkId?.let { storage.getBookmarkById(it) }
+        val pageReg = DomainUtils.getRegistrableDomain(host)
+        val bmReg = bm?.domain?.let { DomainUtils.getRegistrableDomain(it) } ?: ""
+        val isTracked = bm != null && bm.autoTrack && (bmReg.isEmpty() || bmReg == pageReg)
+        val ruleFieldsJson = if (isTracked) {
+            storage.findLearnedRule(RuleEngine.buildRuleKey(url))?.fieldsJson
+        } else null
+        val cacheKey = host + "|" + enabled + "|" + isTracked + "|" +
+            selectors.size + "|" + (selectors.firstOrNull() ?: "") + "|" +
+            scriptlets.size + "|" + (ruleFieldsJson?.hashCode() ?: 0)
+        val js = if (cacheKey == cachedShieldKey && cachedShieldScript.isNotEmpty()) {
+            cachedShieldScript
+        } else {
+            CosmeticScriptBuilder.buildEarlyShieldScript(
+                selectors = selectors,
+                scriptlets = scriptlets,
+                adBlockEnabled = enabled,
+                isTrackedPage = isTracked,
+                learnedRuleFieldsJson = ruleFieldsJson
+            ).also { cachedShieldKey = cacheKey; cachedShieldScript = it }
+        }
         view.evaluateJavascript(js, null)
     }
 
     private fun incrementAdsBlocked(delta: Int, host: String?) {
         val total = sessionAdsBlocked.addAndGet(delta)
         if (!host.isNullOrBlank()) {
-            sessionBlockedHosts.add(host)
+            synchronized(sessionBlockedHosts) {
+                if (sessionBlockedHosts.size < 100) sessionBlockedHosts.add(host)
+            }
         }
-        runOnUiThread {
-            txtAdsBlocked.text = total.toString()
+        val nowMs = System.currentTimeMillis()
+        val prevMs = lastAdsUiAtMs.get()
+        if (nowMs - prevMs >= 500L && lastAdsUiAtMs.compareAndSet(prevMs, nowMs)) {
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed) txtAdsBlocked.text = sessionAdsBlocked.get().toString()
+            }
         }
     }
 
@@ -917,14 +1160,12 @@ class MainActivity : Activity() {
 
     private fun enterPiPModeIfSupported() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && (browserContainer.visibility == View.VISIBLE || customView != null)) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                try {
-                    val params = PictureInPictureParams.Builder()
-                        .setAspectRatio(Rational(16, 9))
-                        .build()
-                    enterPictureInPictureMode(params)
-                } catch (_: Exception) {
-                }
+            try {
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (_: Exception) {
             }
         }
     }
@@ -941,8 +1182,12 @@ class MainActivity : Activity() {
         if (isInPictureInPictureMode) {
             browserToolbar.visibility = View.GONE
             findInPageBar.visibility = View.GONE
+            txtTrackerStatus.visibility = View.GONE
         } else if (customView == null) {
             browserToolbar.visibility = View.VISIBLE
+            if (txtTrackerStatus.text.isNotBlank() && browserContainer.visibility == View.VISIBLE) {
+                txtTrackerStatus.visibility = View.VISIBLE
+            }
         }
     }
 
@@ -994,46 +1239,131 @@ class MainActivity : Activity() {
             REQ_EXPORT_BACKUP -> {
                 val uri = data?.data
                 if (resultCode == RESULT_OK && uri != null) {
-                    try {
-                        contentResolver.openOutputStream(uri)?.use { out ->
-                            out.write(storage.exportBackupJson().toByteArray(Charsets.UTF_8))
+                    ioExecutor.execute {
+                        try {
+                            val payload = storage.exportBackupJson()
+                            val payloadBytes = payload.toByteArray(Charsets.UTF_8)
+                            val outStream = contentResolver.openOutputStream(uri, "wt")
+                                ?: throw IllegalStateException("No output stream")
+                            outStream.use { out ->
+                                out.write(payloadBytes)
+                                out.flush()
+                            }
+                            val readBack = contentResolver.openInputStream(uri)?.use { input ->
+                                val baos = ByteArrayOutputStream()
+                                val buf = ByteArray(8192)
+                                var total = 0
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    total += n
+                                    if (total > PerfBudget.MAX_BACKUP_IMPORT_BYTES) break
+                                    baos.write(buf, 0, n)
+                                }
+                                String(baos.toByteArray(), Charsets.UTF_8)
+                            }
+                            val verified = !readBack.isNullOrBlank() && readBack == payload && try {
+                                val parsed = JSONObject(readBack)
+                                parsed.has("sites") && parsed.has("bookmarks")
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (verified) {
+                                storage.recordExportSuccess()
+                                val obj = JSONObject(payload)
+                                val sitesN = obj.optJSONArray("sites")?.length() ?: 0
+                                val catsN = obj.optJSONArray("categories")?.length() ?: 0
+                                runOnUiThread {
+                                    Toast.makeText(
+                                        this,
+                                        "Backup saved: $sitesN sites, $catsN categories",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                    notifyUiStateChanged()
+                                }
+                            } else {
+                                runOnUiThread {
+                                    Toast.makeText(this, "Backup verification failed — please try exporting again.", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        } catch (_: Exception) {
+                            runOnUiThread {
+                                Toast.makeText(this, "Failed to export backup", Toast.LENGTH_SHORT).show()
+                            }
                         }
-                        Toast.makeText(this, "Backup exported successfully", Toast.LENGTH_SHORT).show()
-                    } catch (_: Exception) {
-                        Toast.makeText(this, "Failed to export backup", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
             REQ_IMPORT_BACKUP -> {
                 val uri = data?.data
                 if (resultCode == RESULT_OK && uri != null) {
-                    try {
-                        val json = contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                        if (!json.isNullOrBlank() && storage.importBackupJson(json)) {
-                            Toast.makeText(this, "Backup imported", Toast.LENGTH_SHORT).show()
-                            notifyUiStateChanged()
-                        } else {
-                            Toast.makeText(this, "Invalid backup file", Toast.LENGTH_SHORT).show()
+                    ioExecutor.execute {
+                        try {
+                            val inStream = contentResolver.openInputStream(uri)
+                            if (inStream == null) {
+                                runOnUiThread {
+                                    Toast.makeText(this, "Could not open backup file.", Toast.LENGTH_LONG).show()
+                                }
+                                return@execute
+                            }
+                            val bytes = inStream.use { input ->
+                                val baos = ByteArrayOutputStream()
+                                val buf = ByteArray(8192)
+                                var total = 0L
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n <= 0) break
+                                    total += n
+                                    if (total > PerfBudget.MAX_BACKUP_IMPORT_BYTES) {
+                                        return@use null
+                                    }
+                                    baos.write(buf, 0, n)
+                                }
+                                baos.toByteArray()
+                            }
+                            if (bytes == null) {
+                                runOnUiThread {
+                                    Toast.makeText(this, "Backup file is too large (max 25 MB).", Toast.LENGTH_LONG).show()
+                                }
+                                return@execute
+                            }
+                            val json = String(bytes, Charsets.UTF_8)
+                            val preview = storage.stageBackupImport(json, bytes.size.toLong())
+                            runOnUiThread {
+                                val quoted = JSONObject.quote(preview.toJson().toString())
+                                uiWebView.evaluateJavascript(
+                                    "if(window.onNativeImportPreview){window.onNativeImportPreview($quoted);}",
+                                    null
+                                )
+                            }
+                        } catch (_: Exception) {
+                            runOnUiThread {
+                                Toast.makeText(this, "Failed to read backup file", Toast.LENGTH_SHORT).show()
+                            }
                         }
-                    } catch (_: Exception) {
-                        Toast.makeText(this, "Failed to read backup file", Toast.LENGTH_SHORT).show()
                     }
                 }
             }
             REQ_PICK_COVER -> {
                 val uri = data?.data
                 if (resultCode == RESULT_OK && uri != null && pendingCoverBookmarkId.isNotEmpty()) {
-                    val dataUri = decodeAndDownscaleCover(uri)
-                    if (dataUri != null) {
-                        val patch = JSONObject().apply {
-                            put("coverUrl", dataUri)
-                            put("coverPinned", true)
+                    val targetId = pendingCoverBookmarkId
+                    ioExecutor.execute {
+                        val dataUri = decodeAndDownscaleCover(uri)
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) return@runOnUiThread
+                            if (dataUri != null) {
+                                val patch = JSONObject().apply {
+                                    put("coverUrl", dataUri)
+                                    put("coverPinned", true)
+                                }
+                                storage.editBookmark(targetId, patch)
+                                notifyUiStateChanged(force = true)
+                                Toast.makeText(this, "Cover updated", Toast.LENGTH_SHORT).show()
+                            } else {
+                                Toast.makeText(this, "Could not load image", Toast.LENGTH_SHORT).show()
+                            }
                         }
-                        storage.editBookmark(pendingCoverBookmarkId, patch)
-                        notifyUiStateChanged()
-                        Toast.makeText(this, "Cover updated", Toast.LENGTH_SHORT).show()
-                    } else {
-                        Toast.makeText(this, "Could not load image", Toast.LENGTH_SHORT).show()
                     }
                 }
                 pendingCoverBookmarkId = ""
@@ -1068,8 +1398,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun notifyUiStateChanged() {
+    private fun notifyUiStateChanged(force: Boolean = false) {
+        if (!force && browserContainer.visibility == View.VISIBLE) {
+            uiStateDirty = true
+            return
+        }
         runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
             uiWebView.evaluateJavascript(
                 "if(window.onNativeStateUpdated){window.onNativeStateUpdated();}",
                 null
@@ -1079,8 +1414,23 @@ class MainActivity : Activity() {
 
     private fun notifyUiFilterStatus() {
         runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
             uiWebView.evaluateJavascript(
                 "if(window.onNativeFilterStatusUpdated){window.onNativeFilterStatusUpdated();}",
+                null
+            )
+        }
+    }
+
+    private fun notifyUiAiStatus(force: Boolean = false) {
+        if (!force && browserContainer.visibility == View.VISIBLE) {
+            uiAiDirty = true
+            return
+        }
+        runOnUiThread {
+            if (isFinishing || isDestroyed) return@runOnUiThread
+            uiWebView.evaluateJavascript(
+                "if(window.onNativeAiStatusUpdated){window.onNativeAiStatusUpdated();}",
                 null
             )
         }
@@ -1089,11 +1439,46 @@ class MainActivity : Activity() {
     override fun onPause() {
         super.onPause()
         CookieManager.getInstance().flush()
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N || !isInPictureInPictureMode) {
+            if (browserContainer.visibility == View.VISIBLE || customView != null) {
+                try { browserWebView.onPause() } catch (_: Exception) {}
+            }
+            try { uiWebView.onPause() } catch (_: Exception) {}
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        try { uiWebView.onResume() } catch (_: Exception) {}
+        if (browserContainer.visibility == View.VISIBLE || customView != null) {
+            browserWebView.onResume()
+        }
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            cachedShieldScript = ""
+            cachedShieldKey = ""
+        }
     }
 
     override fun onDestroy() {
-        browserWebView.destroy()
-        uiWebView.destroy()
+        try { ioExecutor.shutdownNow() } catch (_: Exception) {}
+        try { trackerCoordinator.shutdown() } catch (_: Exception) {}
+        try { geminiClient.shutdown() } catch (_: Exception) {}
+        try {
+            browserWebView.stopLoading()
+            browserWebView.removeJavascriptInterface("OpenReelBridge")
+            (browserWebView.parent as? ViewGroup)?.removeView(browserWebView)
+            browserWebView.destroy()
+        } catch (_: Exception) {}
+        try {
+            uiWebView.stopLoading()
+            uiWebView.removeJavascriptInterface("OpenReelNative")
+            (uiWebView.parent as? ViewGroup)?.removeView(uiWebView)
+            uiWebView.destroy()
+        } catch (_: Exception) {}
         super.onDestroy()
     }
 
@@ -1103,6 +1488,9 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun getFilterStatus(): String = filterListManager.getStatusJson().toString()
+
+        @JavascriptInterface
+        fun getAiStatus(): String = trackerCoordinator.buildAiStatusJson().toString()
 
         @JavascriptInterface
         fun openUrl(url: String, bookmarkId: String) {
@@ -1225,13 +1613,138 @@ class MainActivity : Activity() {
         }
 
         @JavascriptInterface
+        fun pasteText(): String = readClipboardText()
+
+        @JavascriptInterface
+        fun testAndSaveAiKey(rawKey: String) {
+            val opGen = keyOpGeneration.incrementAndGet()
+            geminiClient.testKeyAsync(rawKey) { res ->
+                if (keyOpGeneration.get() != opGen) return@testKeyAsync
+                var effective = res
+                if (res.valid) {
+                    val saved = try { secretKeyStore.saveKey(rawKey.trim()) } catch (_: Exception) { false }
+                    if (saved) {
+                        storage.updateSettings(JSONObject().put("aiEnabled", true))
+                    } else {
+                        effective = res.copy(
+                            valid = false,
+                            message = "Key is valid but could not be saved securely on this device."
+                        )
+                    }
+                }
+                val res = effective
+                val payload = JSONObject().apply {
+                    put("valid", res.valid)
+                    put("quotaExhausted", res.quotaExhausted)
+                    put("errorKind", res.errorKind.name)
+                    put("message", res.message)
+                }
+                val quoted = JSONObject.quote(payload.toString())
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    uiWebView.evaluateJavascript(
+                        "if(window.onNativeAiKeyTestResult){window.onNativeAiKeyTestResult($quoted);}",
+                        null
+                    )
+                    notifyUiStateChanged()
+                    notifyUiAiStatus()
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun removeAiKey() {
+            keyOpGeneration.incrementAndGet()
+            secretKeyStore.clearKey()
+            geminiClient.setKeyState("none")
+            storage.updateSettings(JSONObject().put("aiEnabled", false))
+            notifyUiStateChanged()
+            notifyUiAiStatus()
+        }
+
+        @JavascriptInterface
+        fun forgetLearnedRule(domain: String) {
+            storage.deleteLearnedRulesByDomain(domain)
+            trackerCoordinator.forgetDomain(domain)
+            notifyUiAiStatus(force = true)
+        }
+
+        @JavascriptInterface
+        fun resetLearnedRules() {
+            storage.resetAllLearnedRules()
+            trackerCoordinator.resetAllCaches()
+            notifyUiAiStatus(force = true)
+        }
+
+        @JavascriptInterface
+        fun fixBookmarkWithAi(bookmarkId: String) {
+            val bm = storage.getBookmarkById(bookmarkId)
+            if (bm == null) {
+                val err = JSONObject().put("ok", false).put("bookmarkId", bookmarkId).put("message", "Bookmark not found").toString()
+                val q = JSONObject.quote(err)
+                runOnUiThread {
+                    uiWebView.evaluateJavascript("if(window.onNativeFixBookmarkResult){window.onNativeFixBookmarkResult($q);}", null)
+                }
+                return
+            }
+            val snap = trackerCoordinator.getLastSnapshot()?.takeIf {
+                ExtractionCache.normalizeUrlKey(it.optString("url", "")) == ExtractionCache.normalizeUrlKey(bm.url)
+            }
+            trackerCoordinator.manualFixWithAiAsync(
+                bookmarkId = bookmarkId,
+                url = bm.url,
+                snapshotOverride = snap,
+                commitToBookmark = false,
+                callbacks = trackerHostCallbacks
+            ) { outcome ->
+                val q = JSONObject.quote(outcome.toJson().toString())
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    uiWebView.evaluateJavascript(
+                        "if(window.onNativeFixBookmarkResult){window.onNativeFixBookmarkResult($q);}",
+                        null
+                    )
+                }
+                notifyUiAiStatus(force = true)
+            }
+        }
+
+        @JavascriptInterface
+        fun hasPreImportBackup(): Boolean = storage.hasPreImportBackup()
+
+        @JavascriptInterface
+        fun restorePreImportBackup(): Boolean {
+            val ok = storage.restorePreImportBackup()
+            if (ok) {
+                trackerCoordinator.resetAllCaches()
+                notifyUiStateChanged(force = true)
+                notifyUiAiStatus(force = true)
+            }
+            return ok
+        }
+
+        @JavascriptInterface
+        fun confirmStagedImport(): String {
+            val committed = storage.commitStagedImport()
+            if (committed != null) trackerCoordinator.resetAllCaches()
+            notifyUiStateChanged(force = true)
+            notifyUiAiStatus(force = true)
+            return (committed?.toJson() ?: JSONObject().put("ok", false)).toString()
+        }
+
+        @JavascriptInterface
+        fun cancelStagedImport() {
+            storage.cancelStagedImport()
+        }
+
+        @JavascriptInterface
         fun exportBackup() {
             runOnUiThread {
                 val date = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
                 val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "application/json"
-                    putExtra(Intent.EXTRA_TITLE, "openreel-backup-$date.json")
+                    putExtra(Intent.EXTRA_TITLE, "openreel-backup-$date-v1.2.0.json")
                 }
                 @Suppress("DEPRECATION")
                 startActivityForResult(intent, REQ_EXPORT_BACKUP)

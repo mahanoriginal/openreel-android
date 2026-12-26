@@ -252,6 +252,26 @@
                 android:layout_height="match_parent"
                 android:background="@color/bg_canvas" />
 
+            <!-- Non-blocking Floating AI Tracker Status Pill -->
+            <TextView
+                android:id="@+id/txtTrackerStatus"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="bottom|center_horizontal"
+                android:layout_marginBottom="18dp"
+                android:background="@drawable/bg_badge_pill"
+                android:clickable="false"
+                android:elevation="6dp"
+                android:focusable="false"
+                android:paddingStart="14dp"
+                android:paddingTop="7dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="7dp"
+                android:textColor="@color/accent_teal"
+                android:textSize="12sp"
+                android:textStyle="bold"
+                android:visibility="gone" />
+
             <!-- Custom Network Error Overlay -->
             <LinearLayout
                 android:id="@+id/errorOverlay"

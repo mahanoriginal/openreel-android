@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="openreel_secrets.xml" />
+    <exclude domain="file" path="extraction_cache.json" />
+    <exclude domain="file" path="extraction_cache.json.tmp" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="openreel_secrets.xml" />
+    <exclude domain="file" path="extraction_cache.json" />
+    <exclude domain="file" path="extraction_cache.json.tmp" />
+    </device-transfer>
+</data-extraction-rules>

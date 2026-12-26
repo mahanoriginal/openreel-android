@@ -167,7 +167,7 @@ class FilterListManager(
                         connectTimeout = 12000
                         readTimeout = 20000
                         requestMethod = "GET"
-                        setRequestProperty("User-Agent", "OpenReel/1.1.0 (Android)")
+                        setRequestProperty("User-Agent", "OpenReel/1.2.0 (Android)")
                     }
                     val code = conn.responseCode
                     if (code in 200..299) {
@@ -266,3 +266,4 @@ class FilterListManager(
         }
     }
 }
+

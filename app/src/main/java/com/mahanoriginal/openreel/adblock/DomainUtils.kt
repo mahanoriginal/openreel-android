@@ -38,7 +38,8 @@ object DomainUtils {
     )
 
     private val videoExtensions = listOf(
-        ".mp4", ".m3u8", ".ts", ".webm", ".mpd", ".m4s", ".m4v", ".mkv", ".mov", ".vtt", ".srt"
+        ".mp4", ".m3u8", ".ts", ".webm", ".mpd", ".m4s", ".m4v", ".mkv", ".mov",
+        ".aac", ".mp3", ".ogg", ".vtt", ".srt"
     )
 
     private val externalBlockedSchemes = setOf(
@@ -130,7 +131,8 @@ object DomainUtils {
     fun isBlockedExternalScheme(url: String): Boolean {
         val lower = url.lowercase().trim()
         if (lower.startsWith("http://") || lower.startsWith("https://") ||
-            lower.startsWith("about:") || lower.startsWith("blob:") || lower.startsWith("data:")
+            lower.startsWith("about:") || lower.startsWith("blob:") ||
+            lower.startsWith("data:") || lower.startsWith("mediastream:")
         ) {
             if (lower.startsWith("https://play.google.com/store/") ||
                 lower.startsWith("http://play.google.com/store/")

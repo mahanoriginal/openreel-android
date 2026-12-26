@@ -90,7 +90,7 @@ object HeuristicExtractor {
             .replace(Regex("&#x([0-9a-fA-F]+);")) { m ->
                 m.groupValues[1].toIntOrNull(16)?.let { String(Character.toChars(it)) } ?: " "
             }
-            .replace(Regex("&#(\d+);")) { m ->
+            .replace(Regex("""&#(\d+);""")) { m ->
                 m.groupValues[1].toIntOrNull()?.let { String(Character.toChars(it)) } ?: " "
             }
     }
@@ -165,8 +165,8 @@ object HeuristicExtractor {
         if (low == host.lowercase() || low == reg || (hostCore.length >= 3 && low == hostCore)) return false
         if (siteName.isNotBlank() && low == siteName.trim().lowercase()) return false
         if (BRAND_GENERIC_SEGMENTS.contains(low)) return false
-        if (Regex("(?i)^(episode|ep|season|part)\s*[-:#]?\s*\d{1,4}$").matches(t)) return false
-        if (Regex("(?i)^s\d{1,2}e\d{1,3}$").matches(t)) return false
+        if (Regex("""(?i)^(episode|ep|season|part)\s*[-:#]?\s*\d{1,4}$""").matches(t)) return false
+        if (Regex("""(?i)^s\d{1,2}e\d{1,3}$""").matches(t)) return false
         val toks = tokenize(low)
         val genericToks = setOf("watch","online","free","movies","movie","hd","streaming","official","site","full","download")
         if (toks.isNotEmpty() && toks.all { genericToks.contains(it) }) return false
@@ -599,7 +599,7 @@ object HeuristicExtractor {
             val low = decoded.lowercase()
             if (ROUTE_STOP_WORDS.contains(low)) continue
             if (low.matches(Regex("^[0-9a-f-]{8,}$"))) continue
-            if (Regex("(?i)^(episode|ep|season|s\d+e\d+|watch-online|watch|online)[-_]?(\d+)?$").matches(low)) continue
+            if (Regex("""(?i)^(episode|ep|season|s\d+e\d+|watch-online|watch|online)[-_]?(\d+)?$""").matches(low)) continue
             if (parseEpisodeFromText(decoded.replace('-', ' ')) != null &&
                 decoded.count { it == '-' || it == '_' } <= 1) continue
             val words = decoded.replace(Regex("[-_]+"), " ").trim()
